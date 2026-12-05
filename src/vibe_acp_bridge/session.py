@@ -127,6 +127,8 @@ class Session:
         self.startup: asyncio.Task | None = None
         self.starting = True
         self.closer: asyncio.Task | None = None
+        self.close_error: BridgeError | None = None
+        self.last_fingerprint: str | None = None
         self.lock = asyncio.Lock()
         self.updated = time.monotonic()
         self.response_activity = self.updated
@@ -281,11 +283,11 @@ class Session:
                 return
             await self.events.put(("done", result))
         except Exception as exc:
-            await self.events.put(
-                (
-                    "error",
-                    exc if isinstance(exc, BridgeError) else BridgeError("Vibe session failed."),
-                )
+            # The host can be executing a tool with no completion request open.
+            # A terminal RPC error must release the runtime immediately, rather
+            # than sit in an event queue until the next host request or reaper.
+            self.begin_close(
+                exc if isinstance(exc, BridgeError) else BridgeError("Vibe session failed.")
             )
 
     async def relay_tool(self, name: str, arguments: dict) -> dict:
@@ -335,8 +337,12 @@ class Session:
                 "This conversation already has an active request.", 409, "conversation_busy"
             )
         async with self.lock:
-            if self.closed or self.acp.closed:
-                raise BridgeError("Session expired. Start a new conversation.", 409)
+            if self.closed:
+                raise self.close_error or BridgeError(
+                    "Session expired. Start a new conversation.", 409
+                )
+            if self.acp.closed:
+                raise self.acp.failure or BridgeError("Vibe session exited.", 409, "runtime_exited")
             previous = len(self.history)
             if self.history and messages[:previous] != self.history:
                 self.manager.note_history_difference(self, messages)
@@ -416,7 +422,7 @@ class Session:
                     await self.close(error)
                     raise error from exc
                 if self.closed:
-                    raise BridgeError(
+                    raise self.close_error or BridgeError(
                         "Session was closed. Start a new conversation.", 409, "session_closed"
                     )
                 if kind == "text":
@@ -432,10 +438,22 @@ class Session:
                         message["tool_calls"] = [value]
                         reason = "tool_calls"
                     elif value.get("stopReason") != "end_turn":
-                        await self.close()
-                        raise BridgeError(
-                            f"Vibe ended the turn with {value.get('stopReason', 'unknown')}; no completion fabricated."
+                        stop = value.get("stopReason")
+                        known = isinstance(stop, str) and stop in {
+                            "max_tokens",
+                            "max_turn_requests",
+                            "refusal",
+                            "cancelled",
+                        }
+                        error = BridgeError(
+                            f"Vibe ended the turn with {stop}; no completion fabricated."
+                            if known
+                            else "Invalid Vibe completion reason; session closed.",
+                            502,
+                            "runtime_incomplete" if known else "malformed_acp",
                         )
+                        await self.close(error)
+                        raise error
                     self.history = [*messages, *normalize_messages([message])]
                     self.updated = time.monotonic()
                     return message, reason
@@ -444,6 +462,7 @@ class Session:
         if self.closer is None:
             self.closed = True
             reason = reason or BridgeError("Session explicitly closed.", 409, "session_closed")
+            self.close_error = reason
             self.manager.note_closed(self, reason)
             with contextlib.suppress(asyncio.QueueFull):
                 self.events.put_nowait(("error", reason))
@@ -564,7 +583,7 @@ class Manager:
                     and (not session.task or session.task.done())
                 )
                 if session.closed or session.acp.closed:
-                    retiring.append(session.begin_close())
+                    retiring.append(session.begin_close(session.acp.failure))
                 elif idle and time.monotonic() - session.updated > self.idle_timeout:
                     retiring.append(
                         session.begin_close(
@@ -705,7 +724,7 @@ class Manager:
                     await asyncio.shield(session.startup)
                 except asyncio.CancelledError:
                     if session.closed:
-                        raise BridgeError(
+                        raise session.close_error or BridgeError(
                             "Session closed during startup.", 409, "session_closed"
                         ) from None
                     raise
@@ -732,9 +751,14 @@ class Manager:
             "model": model,
             "choices": [{"index": 0, "message": message, "finish_reason": reason}],
         }
+        session.last_fingerprint = fingerprint
         self.replies[fingerprint] = reply
         if len(self.replies) > 64:
-            self.replies.pop(next(iter(self.replies)))
+            # A busy neighbor must not evict the only retry response for a live
+            # conversation. At most 32 sessions pin one entry each, so this
+            # 64-entry cache always has an unpinned eviction candidate.
+            pinned = {s.last_fingerprint for s in self.sessions.values() if not s.closed}
+            self.replies.pop(next(key for key in self.replies if key not in pinned))
         return reply
 
     async def close(self):

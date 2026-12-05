@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from vibe_acp_bridge.acp import ACP
+from vibe_acp_bridge.acp import ACP, BridgeError
 from vibe_acp_bridge.runtime import initialize_state
 from vibe_acp_bridge.server import create_app
 from vibe_acp_bridge.session import Manager, Session
@@ -94,6 +94,79 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             reply = await response.json()
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
         self.assertEqual(next(iter(self.manager.sessions.values())).sequence, 3)
+
+    async def test_latest_tool_reply_survives_other_conversations_cache_traffic(self):
+        body = self.body("TOOL_ROUNDTRIP", tools=True)
+        first = await (await self.post(body)).json()
+        original = next(iter(self.manager.sessions.values()))
+        other = self.body(key="other")
+        for index in range(65):
+            response = await self.post(other)
+            self.assertEqual(response.status, 200)
+            reply = await response.json()
+            other["messages"] += [
+                reply["choices"][0]["message"],
+                {"role": "user", "content": f"next {index}"},
+            ]
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), first)
+        self.assertFalse(original.closed)
+        self.assertEqual(original.sequence, 1)
+        self.assertLessEqual(len(self.manager.replies), 64)
+        self.append_result(body, first)
+        self.assertEqual((await self.post(body)).status, 200)
+
+    async def test_terminal_cause_is_preserved_in_first_response(self):
+        request = asyncio.create_task(self.post(self.body("WAIT_FOREVER")))
+        for _ in range(100):
+            if self.manager.sessions and next(iter(self.manager.sessions.values())).task:
+                break
+            await asyncio.sleep(0.01)
+        session = next(iter(self.manager.sessions.values()))
+        await session.close(BridgeError("Fixture timeout", 504, "runtime_tool_timeout"))
+        response = await request
+        self.assertEqual(response.status, 504)
+        self.assertEqual((await response.json())["error"]["code"], "runtime_tool_timeout")
+
+    async def test_rpc_failure_while_host_works_closes_without_waiting_for_retry(self):
+        body = self.body("TOOL_ROUNDTRIP RPC_ERROR_WITH_TOOL_PENDING", tools=True)
+        self.append_result(body, await (await self.post(body)).json())
+        session = next(iter(self.manager.sessions.values()))
+        (session.directory / "finish-pending").touch()
+        for _ in range(100):
+            if not self.manager.sessions:
+                break
+            await asyncio.sleep(0.01)
+        self.assertFalse(self.manager.sessions)
+        self.assertIsNotNone(session.acp.process.returncode)
+        response = await self.post(body)
+        self.assertEqual(response.status, 409)
+        self.assertIn("acp_error", await response.text())
+        self.assertNotIn("PRIVATE_UPSTREAM_DETAIL", await response.text())
+
+    async def test_terminal_cause_is_preserved_during_startup(self):
+        entered = asyncio.Event()
+
+        async def delayed(_):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(Session, "start", delayed):
+            request = asyncio.create_task(self.post(self.body()))
+            await asyncio.wait_for(entered.wait(), 1)
+            session = next(iter(self.manager.sessions.values()))
+            await session.close(BridgeError("Fixture startup failure", 502, "acp_error"))
+            response = await request
+        self.assertEqual(response.status, 502)
+        self.assertEqual((await response.json())["error"]["code"], "acp_error")
+        self.assertFalse(self.manager.sessions)
+
+    async def test_unknown_stop_reason_is_not_reflected_to_client(self):
+        response = await self.post(self.body("BAD_STOP_REASON"))
+        self.assertEqual(response.status, 502)
+        self.assertNotIn("PRIVATE_UPSTREAM_DETAIL", await response.text())
+        self.assertFalse(self.manager.sessions)
 
     async def test_thought_and_tool_status_progress_reset_inactivity_without_exposing_thoughts(
         self,

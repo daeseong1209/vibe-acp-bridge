@@ -33,6 +33,7 @@ class ACP:
         self.spawn: asyncio.Task | None = None
         self.closer: asyncio.Task | None = None
         self.closed = False
+        self.failure: BridgeError | None = None
         self.denied_permissions = 0
 
     async def start(self) -> dict:
@@ -73,7 +74,9 @@ class ACP:
 
     async def _read(self):
         assert self.process and self.process.stdout
-        failure = BridgeError("Vibe exited. Start a new conversation; no prompt was replayed.", 409)
+        failure = BridgeError(
+            "Vibe exited. Start a new conversation; no prompt was replayed.", 409, "runtime_exited"
+        )
         try:
             while line := await self.process.stdout.readline():
                 message = json.loads(line)
@@ -124,7 +127,11 @@ class ACP:
                             # Do not relay upstream exception text: it can contain credentials.
                             code = message["error"]["code"]
                             future.set_exception(
-                                BridgeError(f"Vibe ACP rejected the request (code {code}).")
+                                BridgeError(
+                                    f"Vibe ACP rejected the request (code {code}).",
+                                    502,
+                                    "acp_error",
+                                )
                             )
                         else:
                             future.set_result(message["result"])
@@ -139,6 +146,7 @@ class ACP:
             pass
         finally:
             self.closed = True
+            self.failure = failure
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(failure)

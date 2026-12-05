@@ -76,6 +76,9 @@ def prompt(message):
         with lock:
             print("{not-json", flush=True)
         return
+    if "BAD_STOP_REASON" in text:
+        send({"id": message["id"], "result": {"stopReason": "PRIVATE_UPSTREAM_DETAIL"}})
+        return
     if "PERMISSION_REQUEST" in text:
         permission_prompt = message["id"]
         send(
@@ -122,12 +125,26 @@ def prompt(message):
                 "Content-Type": "application/json",
             },
         )
-        if "END_WITH_TOOL_PENDING" in text or "FAIL_WITH_TOOL_PENDING" in text:
+        if any(
+            marker in text
+            for marker in (
+                "END_WITH_TOOL_PENDING",
+                "FAIL_WITH_TOOL_PENDING",
+                "RPC_ERROR_WITH_TOOL_PENDING",
+            )
+        ):
 
             def finish_early():
                 while not Path("finish-pending").exists():
                     time.sleep(0.01)
-                if "FAIL_WITH_TOOL_PENDING" in text:
+                if "RPC_ERROR_WITH_TOOL_PENDING" in text:
+                    send(
+                        {
+                            "id": message["id"],
+                            "error": {"code": -32000, "message": "PRIVATE_UPSTREAM_DETAIL"},
+                        }
+                    )
+                elif "FAIL_WITH_TOOL_PENDING" in text:
                     send(
                         {
                             "method": "session/update",

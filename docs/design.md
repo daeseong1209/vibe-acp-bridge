@@ -69,6 +69,21 @@ retain up to 128 hashed conversation closure reasons and 32 diagnostic events;
 this explains failed retries but is not session persistence. Immediate HTTP
 admission errors keep their original 4xx status even when SSE was requested.
 
+The retry cache holds at most 64 replies. Every live conversation pins its most
+recent fingerprint (at most 32 pins), leaving older replies eligible for eviction.
+A regression with 65 completed responses in a neighboring conversation confirms
+that retrying a pending tool handoff returns the same call ID without executing
+again or closing the original session. Consumed/lost tool-call replies remain
+ineligible for retry, even if still cached.
+
+A terminal prompt RPC failure starts owned cleanup immediately, including when
+no completion request is open because the host is executing a tool. Session and
+transport failures retain a sanitized cause so the first waiting request, startup
+cancellation and later diagnostics do not replace it with a generic close error.
+Unknown `stopReason` values are treated as malformed ACP output; only known
+protocol enum values may appear in a client error, never arbitrary upstream text.
+These additional regressions bring the local suite to 60 tests.
+
 Tool replies can include chronological host updates in the same request. Exactly
 one result must match the outstanding delivered call. New system, developer and
 user messages are preserved as a separate MCP text block labeled
