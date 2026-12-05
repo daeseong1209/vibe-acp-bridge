@@ -77,7 +77,7 @@ def prompt(message):
         )
         with urllib.request.urlopen(call, timeout=10) as result:
             result = json.load(result)
-        update("tool returned: " + result["content"][0]["text"])
+        update("tool returned: " + "\n".join(part["text"] for part in result["content"]))
     else:
         update("fixture answer")
     send({"id": message["id"], "result": {"stopReason": "end_turn"}})

@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -308,11 +309,120 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             if self.manager.sessions and next(iter(self.manager.sessions.values())).task:
                 break
             await asyncio.sleep(0.01)
+        session = next(iter(self.manager.sessions.values()))
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        session = next(iter(self.manager.sessions.values()))
+        self.assertFalse(self.manager.sessions)
         self.assertTrue(session.closed)
+        self.assertIsNotNone(session.acp.process.returncode)
+
+    async def start_host_tool(self):
+        body = self.body("TOOL_ROUNDTRIP")
+        body["tools"] = [
+            {"type": "function", "function": {"name": "echo", "parameters": {"type": "object"}}}
+        ]
+        first = await (await self.post(body)).json()
+        message = first["choices"][0]["message"]
+        call = message["tool_calls"][0]
+        body["messages"] += [
+            message,
+            {"role": "tool", "tool_call_id": call["id"], "content": "HOST_RESULT"},
+        ]
+        return body
+
+    async def test_tool_result_preserves_new_host_messages(self):
+        body = await self.start_host_tool()
+        body["messages"].extend(
+            [
+                {
+                    "role": "developer",
+                    "content": "Command session completed; no follow-up process is running.",
+                },
+                {"role": "user", "content": "Include the tool result in the answer."},
+            ]
+        )
+        reply = await self.post(body)
+        self.assertEqual(reply.status, 200)
+        text = (await reply.json())["choices"][0]["message"]["content"]
+        self.assertIn("HOST_RESULT", text)
+        self.assertIn("[Host conversation updates]", text)
+        self.assertIn('"role":"developer"', text)
+        self.assertLess(
+            text.index("Command session completed"), text.index("Include the tool result")
+        )
+        session = next(iter(self.manager.sessions.values()))
+        self.assertEqual(session.sequence, 1)
+
+    async def test_extra_tool_result_is_not_a_host_message_and_releases_failed_session(self):
+        body = await self.start_host_tool()
+        body["messages"].append(
+            {"role": "tool", "tool_call_id": "unrelated", "content": "not the result"}
+        )
+        response = await self.post(body)
+        self.assertEqual(response.status, 409)
+        self.assertFalse(self.manager.sessions)
+
+    async def test_history_mismatch_releases_slot_and_diagnostics_contain_no_text(self):
+        await self.post(self.body("PRIVATE_ORIGINAL_TEXT"))
+        response = await self.post(self.body("PRIVATE_REPLACEMENT_TEXT"))
+        self.assertEqual(response.status, 409)
+        self.assertFalse(self.manager.sessions)
+        diagnostics = json.dumps(list(self.manager.diagnostics))
+        self.assertNotIn("PRIVATE", diagnostics)
+        self.assertIn("history_mismatch", diagnostics)
+
+    async def test_capacity_release_is_explicit_and_cannot_replay_closed_conversation(self):
+        self.manager.max_sessions = 1
+        await self.post(self.body())
+        other = {**self.body(), "prompt_cache_key": "other"}
+        self.assertEqual((await self.post(other)).status, 429)
+        roster = await (await self.client.get("/v1/sessions", headers=self.headers)).json()
+        session_id = roster["sessions"][0]["id"]
+        self.assertNotIn("test-conversation", json.dumps(roster))
+        self.assertEqual((await self.client.delete(f"/v1/sessions/{session_id}")).status, 401)
+        await self.client.delete(f"/v1/sessions/{session_id}", headers=self.headers)
+        self.assertFalse(self.manager.sessions)
+        self.assertEqual((await self.post(other)).status, 200)
+        # A changed request cannot restart the released runtime even when a slot is free.
+        await self.manager.close()
+        await self.manager.reap()
+        self.assertEqual((await self.post(self.body("new message on old key"))).status, 409)
+
+    async def test_idle_cleanup_never_reaps_waiting_tools_or_inflight_requests(self):
+        await self.start_host_tool()
+        session = next(iter(self.manager.sessions.values()))
+        session.updated = time.monotonic() - self.manager.idle_timeout - 1
+        await self.manager.reap()
+        self.assertIn(session.id, self.manager.sessions)
+        self.assertFalse(session.closed)
+        await self.manager.release(session)
+        task = asyncio.create_task(
+            self.manager.complete({**self.body("WAIT_FOREVER"), "prompt_cache_key": "busy"})
+        )
+        for _ in range(100):
+            if self.manager.sessions and next(iter(self.manager.sessions.values())).task:
+                break
+            await asyncio.sleep(0.01)
+        busy = next(iter(self.manager.sessions.values()))
+        busy.updated = time.monotonic() - self.manager.idle_timeout - 1
+        await self.manager.reap()
+        self.assertFalse(busy.closed)
+        with self.assertRaises(BridgeError) as caught:
+            await self.manager.complete({**self.body("WAIT_FOREVER"), "prompt_cache_key": "busy"})
+        self.assertEqual(caught.exception.code, "conversation_busy")
+        self.assertFalse(busy.closed)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_expired_completed_session_is_reaped(self):
+        await self.post(self.body())
+        session = next(iter(self.manager.sessions.values()))
+        await session.task
+        session.updated = time.monotonic() - self.manager.idle_timeout - 1
+        await self.manager.reap()
+        self.assertFalse(self.manager.sessions)
         self.assertIsNotNone(session.acp.process.returncode)
 
     async def test_timeout_closes_process(self):

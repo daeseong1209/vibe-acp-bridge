@@ -15,7 +15,43 @@ The fixed profile enables only `bridge_*` MCP tools. The runtime's native filesy
 
 ## Sessions and failures
 
-`prompt_cache_key` is used as an **exclusive conversation identifier**, not a shared cache grouping. The complete normalized history must extend the prior history. Tool-set, model, or reasoning changes require a new conversation. At most four sessions are retained, with a one-hour idle cutoff checked on new requests.
+`prompt_cache_key` is used as an **exclusive conversation identifier**, not a shared cache grouping. The complete normalized history must extend the prior history. Tool-set, model, or reasoning changes require a new conversation. Eight sessions are retained by default; `--max-sessions` accepts 1–32. Completed sessions expire after 15 idle minutes by default (`--idle-timeout`), checked both on admission and by a 30-second background sweep. Busy requests and pending tools are not idle. Terminal conversation failures immediately close their runtime and release the slot; a competing busy request cannot close another request's session.
+
+The authenticated session list/close endpoints let an operator reclaim a stopped
+task without restarting all conversations. The list contains opaque runtime IDs,
+models, lifecycle counters and at most 32 mismatch diagnostics containing roles,
+lengths and hashes, with no prompt text, tool arguments or raw conversation IDs.
+Closing does not clear the durable replay ledger.
+
+Tool replies can include chronological host updates in the same request. Exactly
+one result must match the outstanding delivered call. New system, developer and
+user messages are preserved as a separate MCP text block labeled
+`[Host conversation updates]`; they are never dropped or passed off as tool stdout.
+Additional assistant messages or mismatched/duplicate tool results are rejected.
+Explicit MCP-to-host tool mappings distinguish actual relay tool names from the
+host's nested helper names; native Vibe execution remains disabled.
+
+### Tool-handoff regression checks (2026-12-05)
+
+Actual Codex 0.174.0 → OpenCodex 2.100.14 → official Vibe ACP 3.2.1 tests used
+an isolated directory containing a harmless text fixture. DeepSeek V4.1 Flash
+(`none`) and GLM 5.3 (`low`) each read the fixture, ran a two-second Python
+command, and counted the fixture's bytes through three separate host shell
+invocations. All six commands exited successfully and both models returned the
+exact requested final marker. Bridge counters showed three host tool calls per
+session, no denied native permission requests, and no history mismatches.
+
+A separate real-runtime GLM probe returned a fixture tool result together with
+a developer message requesting a new final marker; the final answer matched
+that message. Local fixture tests also cover appended developer/user messages,
+extra tool-result rejection, failure cleanup, explicit capacity reclamation,
+and protection of busy requests and pending tools from idle eviction.
+
+These checks reproduce the repaired tool-result shape and verify actual client
+tool routing. They do not establish the original cause of every historical
+DeepSeek transcript mismatch. Prefix rewriting, context compaction and changed
+tool sets still fail explicitly; no history checks were disabled to make these
+tests pass. Multi-day reliability remains unmeasured.
 
 The model registry is explicit. Each ACP session selects and acknowledges both
 its model and its resolved effort, including default effort, so a previous
@@ -40,7 +76,7 @@ There is no transparent process restart, transcript reconstruction, or resume fr
 
 ## Before calling this stable
 
-- Explicit session reset/list endpoints and controlled ledger rotation.
+- Controlled ledger rotation (session list/close endpoints are implemented).
 - Reliable incremental streaming, usage accounting, and documented limits on generation.
 - Broader actual Codex-client coverage, including tool discovery and context compaction.
 - Session recovery with acknowledgement/reconciliation of potentially executed host tools.

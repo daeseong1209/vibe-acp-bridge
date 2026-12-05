@@ -10,9 +10,10 @@ from typing import Any
 
 
 class BridgeError(Exception):
-    def __init__(self, message: str, status: int = 502):
+    def __init__(self, message: str, status: int = 502, code: str = "bridge_error"):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 class ACP:

@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 
 from .acp import ACP, BridgeError
@@ -130,6 +131,7 @@ class Session:
         )
         self.closed = False
         self.text_size = 0
+        self.runtime_tool_updates = 0
 
     async def start(self):
         mcp_tools = [
@@ -196,6 +198,8 @@ class Session:
         if self.session_id and params.get("sessionId") != self.session_id:
             raise BridgeError("ACP notification belongs to another session.")
         update = params.get("update", {})
+        if update.get("sessionUpdate") in {"tool_call", "tool_call_update"}:
+            self.runtime_tool_updates += 1
         if update.get("sessionUpdate") == "agent_message_chunk":
             content = update.get("content", {})
             if content.get("type") == "text" and isinstance(content.get("text"), str):
@@ -248,8 +252,7 @@ class Session:
             )
         )
         try:
-            text = await asyncio.wait_for(asyncio.shield(future), 600)
-            return {"content": [{"type": "text", "text": text}]}
+            return await asyncio.wait_for(asyncio.shield(future), 600)
         except TimeoutError as exc:
             await self.close()
             raise BridgeError("Host tool result timed out; session closed.", 504) from exc
@@ -258,40 +261,71 @@ class Session:
 
     async def complete(self, messages: list[dict]) -> tuple[dict, str]:
         if self.lock.locked():
-            raise BridgeError("This conversation already has an active request.", 409)
+            raise BridgeError(
+                "This conversation already has an active request.", 409, "conversation_busy"
+            )
         async with self.lock:
             if self.closed or self.acp.closed:
                 raise BridgeError("Session expired. Start a new conversation.", 409)
             previous = len(self.history)
             if self.history and messages[:previous] != self.history:
+                self.manager.note_history_difference(self, messages)
                 raise BridgeError(
-                    "Conversation history changed; explicit new conversation required.", 409
+                    "Conversation history changed; explicit new conversation required.",
+                    409,
+                    "history_mismatch",
                 )
             additions = messages[previous:]
             if not additions:
                 raise BridgeError("No new message in the conversation.", 409)
             if self.answers:
-                if len(additions) != 1 or additions[0]["role"] != "tool":
+                results = [item for item in additions if item["role"] == "tool"]
+                updates = [item for item in additions if item["role"] != "tool"]
+                if len(results) != 1 or any(
+                    item["role"] not in {"system", "developer", "user"} for item in updates
+                ):
                     raise BridgeError(
-                        "The pending tool call requires exactly one matching tool result.", 409
+                        "The pending tool call requires one matching result and optional host messages.",
+                        409,
+                        "tool_result_mismatch",
                     )
-                answer = additions[0]
+                answer = results[0]
                 call_id = answer["tool_call_id"]
                 future = self.answers.get(call_id)
                 if future is None or future.done() or call_id not in self.delivered:
                     raise BridgeError("Unknown, undelivered, or duplicate tool result.", 409)
-                future.set_result(answer["content"])
+                content = [{"type": "text", "text": answer["content"]}]
+                if updates:
+                    # Keep actual tool stdout in its own block. These messages come from the
+                    # authenticated host, not from the executed tool or an upstream model.
+                    content.append(
+                        {"type": "text", "text": "[Host conversation updates]\n" + compact(updates)}
+                    )
+                future.set_result({"content": content})
             else:
                 if any(item["role"] == "tool" for item in additions):
                     raise BridgeError("No pending tool call accepts these results.", 409)
                 if self.task and not self.task.done():
                     raise BridgeError("Previous Vibe prompt is still active.", 409)
                 self.text_size = 0
+                tool_map = "\n".join(
+                    f"- bridge_host_{index} is the callable MCP tool for host function {tool['name']}."
+                    for index, tool in enumerate(self.tools)
+                )
                 prompt = (
                     "You are answering for a host coding client. Follow the conversation below. "
                     "Use only the supplied bridge host tools when tools are needed; the host executes them. "
                     "Tool descriptions identify the original host function names. "
+                    "Names in the host transcript are NOT callable Vibe native tools. "
+                    "Always invoke the mapped bridge MCP tool instead. For an exec/code-mode host "
+                    "function, put JavaScript in its input argument; nested helpers run on the host. "
+                    "Native Vibe shell/file tools are unavailable here. "
+                    "A separate [Host conversation updates] tool-result block carries new host "
+                    "messages with explicit roles; preserve their order and follow their instructions. "
                     "Return the answer to the user, without discussing this transport.\n\n"
+                    + "Callable tool mapping:\n"
+                    + (tool_map or "No host tools supplied.")
+                    + "\n\n"
                     + "\n\n".join(f"[{item['role']}]\n{item['content']}" for item in additions)
                 )
                 self.task = asyncio.create_task(self.run_prompt(prompt))
@@ -341,12 +375,24 @@ class Session:
 
 
 class Manager:
-    def __init__(self, root: Path, command: list[str], origin: str, turn_timeout: float = 600):
+    def __init__(
+        self,
+        root: Path,
+        command: list[str],
+        origin: str,
+        turn_timeout: float = 600,
+        max_sessions: int = 8,
+        idle_timeout: float = 900,
+    ):
         self.root, self.command, self.origin = root, command, origin
         self.turn_timeout = turn_timeout
+        if not 1 <= max_sessions <= 32 or idle_timeout <= 0:
+            raise ValueError("max_sessions must be 1–32 and idle_timeout must be positive")
+        self.max_sessions, self.idle_timeout = max_sessions, idle_timeout
         self.sessions: dict[str, Session] = {}
         self.create_lock = asyncio.Lock()
         self.replies: dict[str, dict] = {}
+        self.diagnostics: deque[dict] = deque(maxlen=32)
         self.ledger = root / "seen-conversations.json"
         if self.ledger.is_symlink():
             raise BridgeError("Conversation ledger must not be a symlink.", 500)
@@ -355,6 +401,58 @@ class Manager:
             not isinstance(key, str) or len(key) != 64 for key in self.seen
         ):
             raise BridgeError("Invalid conversation ledger.", 500)
+
+    def note_history_difference(self, session: Session, messages: list[dict]):
+        def shape(item):
+            if item is None:
+                return None
+            return {
+                "role": item["role"],
+                "text_chars": len(item["content"]),
+                "tool_calls": len(item.get("tool_calls", [])),
+                "content_hash": hashlib.sha256(compact(item).encode()).hexdigest()[:16],
+            }
+
+        index = next(
+            (
+                i
+                for i, old in enumerate(session.history)
+                if i >= len(messages) or messages[i] != old
+            ),
+            0,
+        )
+        self.diagnostics.append(
+            {
+                "code": "history_mismatch",
+                "session_id": session.id,
+                "model": session.model,
+                "index": index,
+                "expected": shape(session.history[index]),
+                "received": shape(messages[index]) if index < len(messages) else None,
+            }
+        )
+
+    async def reap(self):
+        async with self.create_lock:
+            await self._reap_locked()
+
+    async def _reap_locked(self):
+        for session in list(self.sessions.values()):
+            idle = (
+                not session.lock.locked()
+                and not session.answers
+                and (not session.task or session.task.done())
+            )
+            if (
+                session.closed
+                or session.acp.closed
+                or (idle and time.monotonic() - session.updated > self.idle_timeout)
+            ):
+                await self.release(session)
+
+    async def release(self, session: Session):
+        await session.close()
+        self.sessions.pop(session.id, None)
 
     def record_conversation(self, key: str):
         digest = hashlib.sha256(key.encode()).hexdigest()
@@ -412,10 +510,7 @@ class Manager:
                 )
             return cached
         async with self.create_lock:
-            for session in list(self.sessions.values()):
-                if session.closed or time.monotonic() - session.updated > 3600:
-                    await session.close()
-                    self.sessions.pop(session.id, None)
+            await self._reap_locked()
             candidates = [session for session in self.sessions.values() if session.key == key]
             if len(candidates) > 1:
                 raise BridgeError(
@@ -446,10 +541,11 @@ class Manager:
                         "Bridge session was lost or its tools/history changed. Start a new conversation.",
                         409,
                     )
-                if len(self.sessions) >= 4:
+                if len(self.sessions) >= self.max_sessions:
                     raise BridgeError(
-                        "Four active sessions are already allocated. Close one or restart explicitly.",
+                        f"All {self.max_sessions} session slots are allocated. Close a session through /v1/sessions or wait for idle cleanup.",
                         429,
+                        "session_capacity",
                     )
                 self.record_conversation(key)
                 session = Session(self, model, tools, effort, key)
@@ -463,7 +559,11 @@ class Manager:
         try:
             message, reason = await session.complete(messages)
         except asyncio.CancelledError:
-            await session.close()
+            await self.release(session)
+            raise
+        except BridgeError as exc:
+            if exc.code != "conversation_busy":
+                await self.release(session)
             raise
         reply = {
             "id": "chatcmpl_vab_" + secrets.token_hex(12),

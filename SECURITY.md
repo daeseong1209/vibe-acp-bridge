@@ -2,7 +2,7 @@
 
 The preview is for one trusted local user. It is not a multi-user service, OS sandbox, or a supported public network endpoint.
 
-- Bind only to IPv4 loopback; require a random bearer token for health, models, and inference.
+- Bind only to IPv4 loopback; require a random bearer token for health, models, inference, and session list/close operations.
 - Reject browser `Origin` headers and unexpected HTTP hosts. No CORS permissions are granted.
 - Use separate random tokens for the per-session internal MCP relay.
 - Use owner-only state directories and credential files outside Git. Refuse symlinks for managed security-critical state paths.

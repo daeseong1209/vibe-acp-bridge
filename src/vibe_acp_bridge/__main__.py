@@ -29,6 +29,10 @@ def main():
         choices=sorted({effort for model in MODELS.values() for effort in model.efforts}),
     )
     parser.add_argument("--upgrade-profile", action="store_true")
+    parser.add_argument("--max-sessions", type=int, default=8)
+    parser.add_argument(
+        "--idle-timeout", type=float, default=900, help="Completed-session idle timeout in seconds"
+    )
     args = parser.parse_args()
     if args.upgrade_profile and args.command != "init":
         parser.error("--upgrade-profile is only valid with init")
@@ -51,7 +55,13 @@ def main():
         parser.error(
             "This preview requires Vibe ACP 3.2.1. Upgrades require compatibility verification."
         )
-    manager = Manager(root, [args.vibe_command], f"http://127.0.0.1:{args.port}")
+    manager = Manager(
+        root,
+        [args.vibe_command],
+        f"http://127.0.0.1:{args.port}",
+        max_sessions=args.max_sessions,
+        idle_timeout=args.idle_timeout,
+    )
     if args.command == "doctor":
 
         async def doctor():

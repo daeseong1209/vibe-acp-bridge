@@ -3,6 +3,7 @@ import contextlib
 import hmac
 import ipaddress
 import json
+import time
 
 from aiohttp import web
 
@@ -39,7 +40,8 @@ def create_app(manager: Manager, token: str) -> web.Application:
             return await handler(request)
         except BridgeError as exc:
             return web.json_response(
-                {"error": {"message": str(exc), "type": "bridge_error"}}, status=exc.status
+                {"error": {"message": str(exc), "type": "bridge_error", "code": exc.code}},
+                status=exc.status,
             )
         except (json.JSONDecodeError, UnicodeDecodeError):
             return web.json_response(
@@ -56,8 +58,41 @@ def create_app(manager: Manager, token: str) -> web.Application:
                 "version": "0.1.0",
                 "runtime": "vibe-acp",
                 "sessions": len(manager.sessions),
+                "max_sessions": manager.max_sessions,
             }
         )
+
+    async def sessions(request):
+        await manager.reap()
+        return web.json_response(
+            {
+                "max_sessions": manager.max_sessions,
+                "idle_timeout_seconds": manager.idle_timeout,
+                "sessions": [
+                    {
+                        "id": s.id,
+                        "model": s.model,
+                        "state": "busy"
+                        if s.lock.locked()
+                        else "waiting_for_tool"
+                        if s.answers
+                        else "idle",
+                        "idle_seconds": round(time.monotonic() - s.updated, 1),
+                        "host_tool_calls": s.sequence,
+                        "runtime_tool_updates": s.runtime_tool_updates,
+                        "denied_native_permissions": s.acp.denied_permissions,
+                    }
+                    for s in manager.sessions.values()
+                ],
+                "diagnostics": list(manager.diagnostics),
+            }
+        )
+
+    async def close_session(request):
+        session = manager.sessions.get(request.match_info["session"])
+        if session is not None:
+            await manager.release(session)
+        return web.json_response({"closed": True})
 
     async def models(request):
         return web.json_response(
@@ -129,7 +164,16 @@ def create_app(manager: Manager, token: str) -> web.Application:
             await response.write(
                 (
                     "data: "
-                    + json.dumps({"error": {"message": str(exc), "type": "bridge_error"}})
+                    + json.dumps(
+                        {
+                            "error": {
+                                "message": str(exc),
+                                "type": "bridge_error",
+                                "code": exc.code,
+                                "status": exc.status,
+                            }
+                        }
+                    )
                     + "\n\n"
                 ).encode()
             )
@@ -140,12 +184,26 @@ def create_app(manager: Manager, token: str) -> web.Application:
                     await task
         return response
 
-    async def cleanup(_):
-        await manager.close()
+    async def lifecycle(_):
+        async def reap_idle():
+            while True:
+                await asyncio.sleep(30)
+                await manager.reap()
+
+        reaper = asyncio.create_task(reap_idle())
+        try:
+            yield
+        finally:
+            reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reaper
+            await manager.close()
 
     app.router.add_get("/health", health)
     app.router.add_get("/v1/models", models)
+    app.router.add_get("/v1/sessions", sessions)
+    app.router.add_delete("/v1/sessions/{session}", close_session)
     app.router.add_post("/v1/chat/completions", chat)
     app.router.add_post("/internal/{session}", relay)
-    app.on_cleanup.append(cleanup)
+    app.cleanup_ctx.append(lifecycle)
     return app

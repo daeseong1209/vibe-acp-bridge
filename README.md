@@ -19,6 +19,7 @@ The bridge does not call Mistral's inference API or imitate Vibe request metadat
 - Mistral Large 4, DeepSeek V4.1 Flash 1017, GLM 5.3, and GLM 5.3 Flash (standard and `vibe-free` routes); text input and sequential function calls.
 - Manual live tests on 2026-12-05 through OpenCodex: the host received a function call, returned a fixed probe result, and Vibe included that result in its answer. Mistral Large 4, DeepSeek, and all three GLM routes passed. The account's Vibe usage increased; its API usage did not. DeepSeek's two-step probe used approximately $0.0031 of Vibe allowance; the three GLM probes together used approximately $0.0167. These are observations for that account and date, not billing guarantees. The listed context windows come from model metadata; these bridge tests were small requests, not 1M-token load tests.
 - GLM ACP option acknowledgement passed for `low`, `high`, and `max` on all three routes. Paid tool-roundtrip tests covered GLM 5.3 at `low`, Flash at `max`, and Flash `vibe-free` at `high`. Vibe usage also increased during the `vibe-free` probe; do not infer zero cost from the route's name.
+- Follow-up tests on 2026-12-05 used actual Codex 0.174.0 through OpenCodex 2.100.14. DeepSeek (`none`) and GLM 5.3 (`low`) each completed three separate host shell calls and returned the required final marker. Neither session recorded denied native permissions or history mismatches. A separate GLM test confirmed that a tool result accompanied by a new developer message reaches the official runtime and affects the final answer. These bounded tests cover the repaired tool handoff, not arbitrary long-running conversations or context compaction.
 
 ## Install and authenticate
 
@@ -120,10 +121,14 @@ can show the existing Mistral account's budget on the Vibe Acp card in OpenCodex
 
 - `GET /health`: authenticated health and allocated session count.
 - `GET /v1/models`: the supported model routes and reasoning efforts.
+- `GET /v1/sessions`: authenticated session IDs, models, busy/waiting/idle state, tool counters and bounded content-free mismatch diagnostics. No prompts, arguments, conversation keys or credentials are returned.
+- `DELETE /v1/sessions/{id}`: explicitly close a selected conversation and its runtime, freeing its slot. Its conversation ID cannot be replayed afterward.
 - `POST /v1/chat/completions`: text messages, `n=1`, automatic sequential function calls, optional `reasoning_effort`.
 - `stream=true` returns SSE with keepalives. Output is currently buffered until a tool handoff or turn completion; it is not token-by-token streaming.
-- Four simultaneous conversations, one in-flight request per conversation, one outstanding host tool call.
+- Eight retained conversations by default (`--max-sessions 1..32`), one in-flight request per conversation, one outstanding host tool call. This is a bridge resource limit, not a Mistral subscription limit.
+- Terminal errors while processing a conversation release its slot immediately. Rejected requests that change its model, tools or effort leave the original session available. A background check runs every 30 seconds and removes completed conversations idle for 15 minutes (`--idle-timeout` seconds). Continuing after that expiry requires a new conversation. In-flight requests and pending host tools are never evicted as idle. Use the authenticated session API to close a finished task sooner.
 - A tool result must match the exact call ID and conversation history. Replaying a completed tool call is refused.
+- A matching result may arrive with new system, developer or user messages, such as Codex command-session updates. The relay preserves actual tool output in its first content block and puts these host messages in a separate, role-labeled block. Extra or unrelated tool results remain errors.
 - No automatic prompt replay after crashes, timeouts, cancellation, or loss of a session. Session continuity is in memory; restarting the bridge requires a new conversation. The bridge does not claim portable Codex↔Vibe saved sessions.
 - Identical requests within a conversation are treated as retries and share a bounded response cache. Use a new conversation ID for a fresh independent attempt.
 - Image/audio input and non-function tools are rejected. Sampling settings and per-request token caps are not mapped onto ACP; this preview is not a full OpenAI API implementation. It does not report fabricated token usage.
