@@ -105,6 +105,15 @@ behavior and billing were not tested here.
 
 Do not overwrite existing providers or make the preview the global default. OpenCodex supplies Responses API translation; this bridge intentionally exposes only Chat Completions.
 
+If newly added models are missing from `/model` in Codex 0.174, a fresh terminal
+can still share an older background app-server. `codex --no-daemon` starts an
+independent client/server with the current catalog; this avoids restarting other
+active Codex sessions. Verified against the actual terminal model picker.
+
+An [optional, version-pinned quota display integration](integrations/opencodex/README.md)
+can show the existing Mistral account's budget on the Vibe Acp card in OpenCodex
+2.100.14. It is independent of inference and may need revalidation after upgrades.
+
 **A stable, exclusive conversation ID in `prompt_cache_key` is required.** Shared cache-cohort keys must not be used as conversation IDs. Missing IDs, changed histories, changed tools, and missing pending tool calls fail explicitly instead of silently joining or rebuilding sessions.
 
 ## API and lifecycle
