@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+dist/
+build/
+.env
+.env.*
+*.key
+*.pem
+*.log
+.vibe/
+.state/
+runtime/
+local/
+.DS_Store

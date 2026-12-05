@@ -1,0 +1,28 @@
+[project]
+name = "vibe-acp-bridge"
+version = "0.1.0"
+description = "Local OpenAI-compatible tool relay through the official Mistral Vibe ACP runtime"
+requires-python = ">=3.12"
+dependencies = ["aiohttp>=3.13,<4"]
+license = "MIT"
+
+[project.scripts]
+vibe-acp-bridge = "vibe_acp_bridge.__main__:main"
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vibe_acp_bridge"]
+
+[dependency-groups]
+dev = ["ruff>=0.14,<1"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+ignore = ["E501"]

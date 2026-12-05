@@ -1,0 +1,200 @@
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from vibe_acp_bridge.runtime import initialize_state
+from vibe_acp_bridge.server import create_app
+from vibe_acp_bridge.session import Manager
+
+
+class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        initialize_state(self.root)
+        self.manager = Manager(
+            self.root,
+            [sys.executable, str(Path(__file__).with_name("fake_acp.py"))],
+            "http://127.0.0.1:0",
+            turn_timeout=2,
+        )
+        self.token = "test-local-token-" + "x" * 32
+        self.client = TestClient(TestServer(create_app(self.manager, self.token)))
+        await self.client.start_server()
+        self.manager.origin = str(self.client.make_url("")).rstrip("/")
+        self.headers = {"Authorization": "Bearer " + self.token}
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        self.temporary.cleanup()
+
+    async def post(self, body):
+        return await self.client.post("/v1/chat/completions", json=body, headers=self.headers)
+
+    def body(self, text="hello"):
+        return {
+            "model": "mistral-large-4",
+            "prompt_cache_key": "test-conversation",
+            "messages": [{"role": "user", "content": text}],
+        }
+
+    async def test_identical_prompts_in_different_threads_stay_separate(self):
+        first = await (await self.post(self.body())).json()
+        second = await (
+            await self.post({**self.body(), "prompt_cache_key": "another-thread"})
+        ).json()
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(len(self.manager.sessions), 2)
+
+    async def test_missing_conversation_id_is_rejected(self):
+        body = self.body()
+        body.pop("prompt_cache_key")
+        self.assertEqual((await self.post(body)).status, 400)
+
+    async def test_changed_history_and_tools_are_not_silently_replayed(self):
+        await self.post(self.body())
+        self.assertEqual((await self.post(self.body("replacement history"))).status, 409)
+        body = self.body()
+        body["tools"] = [{"type": "function", "function": {"name": "new_tool"}}]
+        self.assertEqual((await self.post(body)).status, 409)
+
+    async def test_auth_and_origin(self):
+        response = await self.client.get("/health")
+        self.assertEqual(response.status, 401)
+        response = await self.client.get(
+            "/health", headers={**self.headers, "Origin": "https://example.org"}
+        )
+        self.assertEqual(response.status, 403)
+        response = await self.client.get(
+            "/health", headers={**self.headers, "Host": "attacker.example"}
+        )
+        self.assertEqual(response.status, 403)
+
+    async def test_text_and_duplicate_request_no_replay(self):
+        body = self.body()
+        first = await (await self.post(body)).json()
+        second = await (await self.post(body)).json()
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(len(self.manager.sessions), 1)
+        self.assertEqual(first["choices"][0]["message"]["content"], "fixture answer")
+
+    async def test_followup_keeps_session(self):
+        body = self.body()
+        first = await (await self.post(body)).json()
+        body["messages"] += [
+            first["choices"][0]["message"],
+            {"role": "user", "content": "continue"},
+        ]
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(len(self.manager.sessions), 1)
+
+    async def test_tool_roundtrip_only_host_executes(self):
+        body = self.body("TOOL_ROUNDTRIP")
+        body["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "parameters": {"type": "object", "properties": {"value": {"type": "string"}}},
+                },
+            }
+        ]
+        original = json.loads(json.dumps(body))
+        first = await (await self.post(body)).json()
+        self.assertEqual(first["choices"][0]["finish_reason"], "tool_calls")
+        message = first["choices"][0]["message"]
+        call = message["tool_calls"][0]
+        self.assertEqual(call["function"]["name"], "echo")
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"value": "roundtrip"})
+        body["messages"] += [
+            message,
+            {"role": "tool", "tool_call_id": call["id"], "content": "HOST_RESULT"},
+        ]
+        second = await (await self.post(body)).json()
+        self.assertIn("HOST_RESULT", second["choices"][0]["message"]["content"])
+        duplicate = await (await self.post(body)).json()
+        self.assertEqual(duplicate["id"], second["id"])
+        self.assertEqual((await self.post(original)).status, 409)
+
+    async def test_runtime_restart_cannot_replay_an_old_conversation(self):
+        await self.post(self.body())
+        restarted = Manager(self.root, self.manager.command, self.manager.origin)
+        from vibe_acp_bridge.acp import BridgeError
+
+        with self.assertRaises(BridgeError) as caught:
+            await restarted.complete(self.body())
+        self.assertEqual(caught.exception.status, 409)
+        self.assertFalse(restarted.sessions)
+
+    async def test_stale_tool_results_fail_closed(self):
+        body = self.body()
+        body["messages"].append(
+            {"role": "tool", "tool_call_id": "call_vab_lost_1", "content": "do not replay"}
+        )
+        response = await self.post(body)
+        self.assertEqual(response.status, 409)
+        self.assertEqual(len(self.manager.sessions), 0)
+
+    async def test_unknown_model_and_image_fail(self):
+        body = self.body()
+        body["model"] = "unknown"
+        self.assertEqual((await self.post(body)).status, 400)
+        body = self.body()
+        body["messages"][0]["content"] = [
+            {"type": "image_url", "image_url": {"url": "https://example.org/image.png"}}
+        ]
+        self.assertEqual((await self.post(body)).status, 400)
+
+    async def test_runtime_exit_is_not_replayed(self):
+        response = await self.post(self.body("EXIT_NOW"))
+        self.assertEqual(response.status, 409)
+        self.assertTrue(all(session.closed for session in self.manager.sessions.values()))
+
+    async def test_native_permission_is_denied(self):
+        result = await (await self.post(self.body("PERMISSION_REQUEST"))).json()
+        self.assertEqual(result["choices"][0]["message"]["content"], "permission cancelled")
+        self.assertEqual(next(iter(self.manager.sessions.values())).acp.denied_permissions, 1)
+
+    async def test_malformed_acp_frame_closes_session(self):
+        self.assertEqual((await self.post(self.body("MALFORMED_FRAME"))).status, 502)
+        self.assertTrue(all(session.closed for session in self.manager.sessions.values()))
+
+    async def test_cancelled_request_terminates_runtime(self):
+        task = asyncio.create_task(self.manager.complete(self.body("WAIT_FOREVER")))
+        for _ in range(100):
+            if self.manager.sessions and next(iter(self.manager.sessions.values())).task:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        session = next(iter(self.manager.sessions.values()))
+        self.assertTrue(session.closed)
+        self.assertIsNotNone(session.acp.process.returncode)
+
+    async def test_timeout_closes_process(self):
+        response = await self.post(self.body("WAIT_FOREVER"))
+        self.assertEqual(response.status, 504)
+        self.assertTrue(all(session.closed for session in self.manager.sessions.values()))
+
+    async def test_sse(self):
+        response = await self.post({**self.body(), "stream": True})
+        content = await response.text()
+        self.assertIn('"object": "chat.completion.chunk"', content)
+        self.assertIn("data: [DONE]", content)
+
+    async def test_internal_relay_token_is_separate(self):
+        await self.post(self.body())
+        identifier = next(iter(self.manager.sessions))
+        response = await self.client.post(f"/internal/{identifier}", headers=self.headers, json={})
+        self.assertEqual(response.status, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

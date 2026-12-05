@@ -1,0 +1,174 @@
+"""Bounded ACP v1 JSON-RPC transport. No credentials or HTTP inference here."""
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+
+class BridgeError(Exception):
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.status = status
+
+
+class ACP:
+    def __init__(
+        self,
+        command: list[str],
+        cwd: str,
+        env: dict[str, str],
+        update: Callable[[dict], Awaitable[None]],
+    ):
+        self.command, self.cwd, self.env, self.update = command, cwd, env, update
+        self.process: asyncio.subprocess.Process | None = None
+        self.pending: dict[int, asyncio.Future] = {}
+        self.serial = 0
+        self.reader: asyncio.Task | None = None
+        self.drain: asyncio.Task | None = None
+        self.closed = False
+        self.denied_permissions = 0
+
+    async def start(self) -> dict:
+        self.process = await asyncio.create_subprocess_exec(
+            *self.command,
+            cwd=self.cwd,
+            env=self.env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=8 * 1024 * 1024,
+            start_new_session=True,
+        )
+        self.reader = asyncio.create_task(self._read())
+        self.drain = asyncio.create_task(self._drain_stderr())
+        result = await self.call(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientInfo": {"name": "vibe-acp-bridge", "version": "0.1.0"},
+                "clientCapabilities": {},
+            },
+            timeout=45,
+        )
+        if result.get("protocolVersion") != 1:
+            raise BridgeError("Unsupported ACP version; this bridge requires ACP v1.")
+        return result
+
+    async def _drain_stderr(self):
+        # Runtime logs can contain private inputs. Drain without recording or forwarding them.
+        assert self.process and self.process.stderr
+        while await self.process.stderr.read(8192):
+            pass
+
+    async def _read(self):
+        assert self.process and self.process.stdout
+        failure = BridgeError("Vibe exited. Start a new conversation; no prompt was replayed.", 409)
+        try:
+            while line := await self.process.stdout.readline():
+                message = json.loads(line)
+                if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+                    raise ValueError("Invalid RPC frame")
+                if "method" in message:
+                    if "id" in message:
+                        if message["method"] == "session/request_permission":
+                            self.denied_permissions += 1
+                            await self.send(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": message["id"],
+                                    "result": {"outcome": {"outcome": "cancelled"}},
+                                }
+                            )
+                        else:
+                            await self.send(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": message["id"],
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "Unsupported client method",
+                                    },
+                                }
+                            )
+                    elif message["method"] == "session/update":
+                        await self.update(message.get("params", {}))
+                elif "id" in message:
+                    future = self.pending.pop(message["id"], None)
+                    if future is not None and not future.done():
+                        if "error" in message:
+                            # Do not relay upstream exception text: it can contain credentials.
+                            code = message["error"].get("code")
+                            future.set_exception(
+                                BridgeError(f"Vibe ACP rejected the request (code {code}).")
+                            )
+                        elif isinstance(message.get("result"), dict):
+                            future.set_result(message["result"])
+                        else:
+                            future.set_exception(BridgeError("Invalid ACP result."))
+        except (ValueError, TypeError, KeyError, asyncio.LimitOverrunError, BridgeError):
+            failure = BridgeError("Malformed or oversized Vibe ACP output; session closed.")
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self.closed = True
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(failure)
+            self.pending.clear()
+
+    async def send(self, message: dict):
+        if self.closed or not self.process or not self.process.stdin:
+            raise BridgeError("Vibe session is closed. Start a new conversation.", 409)
+        try:
+            self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
+            await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise BridgeError("Vibe process disconnected; no automatic replay.", 409) from exc
+
+    async def call(self, method: str, params: dict, timeout: float = 600) -> dict[str, Any]:  # noqa: ASYNC109 -- per-RPC deadline
+        self.serial += 1
+        identifier = self.serial
+        future = asyncio.get_running_loop().create_future()
+        self.pending[identifier] = future
+        try:
+            await self.send(
+                {"jsonrpc": "2.0", "id": identifier, "method": method, "params": params}
+            )
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError as exc:
+            raise BridgeError(
+                "Vibe request timed out; session must be closed, not replayed.", 504
+            ) from exc
+        finally:
+            self.pending.pop(identifier, None)
+
+    async def close(self, session_id: str | None = None):
+        if session_id and not self.closed:
+            with contextlib.suppress(Exception):
+                await self.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": session_id},
+                    }
+                )
+        process = self.process
+        if process and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(process.wait(), 3)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+        for task in (self.reader, self.drain):
+            if task and task is not asyncio.current_task():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self.closed = True
