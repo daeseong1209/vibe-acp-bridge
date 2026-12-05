@@ -7,7 +7,7 @@ Vibe is an agent, not a stateless model API. A thin HTTP wrapper cannot promise 
 1. OpenCodex converts a Codex Responses request into Chat Completions.
 2. The bridge validates the conversation ID, text messages, model, and function schemas.
 3. One official Vibe ACP process owns one conversation. Model and thinking choices are acknowledged through `session/set_config_option`; a missing or substituted choice is an error.
-4. The function schemas are exposed through a small MCP stdio process. It cannot execute functions. A call creates a pending host request and waits.
+4. The function schemas are exposed through a small MCP stdio process, supplied through ACP session initialization. It cannot execute functions. A call creates a pending host request and waits.
 5. The HTTP response returns the corresponding OpenAI function call. Codex executes it according to its own permissions.
 6. The next request provides the matching result, unblocking the same Vibe prompt.
 
@@ -22,6 +22,50 @@ task without restarting all conversations. The list contains opaque runtime IDs,
 models, lifecycle counters and at most 32 mismatch diagnostics containing roles,
 lengths and hashes, with no prompt text, tool arguments or raw conversation IDs.
 Closing does not clear the durable replay ledger.
+
+Admission reserves a slot under a short lock, then starts the runtime outside
+that lock. A separate startup lock protects the shared Vibe configuration while
+allowing existing conversations to return tool results. Starting sessions cannot
+be expired as idle. Expiry marks sessions as closing atomically, then waits for
+process cleanup outside the admission lock.
+
+The `session/prompt` RPC spans all host tool rounds and has no cumulative time
+limit. The host's outstanding completion request enforces an ACP-response
+inactivity deadline; the relay separately bounds each host-tool result wait.
+Both default to 600 seconds and are configurable. This preserves limits for a
+stalled model or abandoned tool without terminating a progressing long task.
+
+Official Vibe 3.2.1 has two shorter upstream limits: its default MCP call
+timeout is 60 seconds, and `vibe/app_server/_runtime.py` hard-codes
+`RustProgrammaticToolSettings(max_elapsed_ms=60_000)`. The local harness applies
+that program budget to calls originating in a program. Raising the MCP timeout
+through Vibe's environment configuration was tested and still produced an
+explicit program-budget `tool_timeout`; that ineffective workaround is not used.
+The runtime is not patched. A long blocking host tool therefore remains a known
+compatibility limit. Promptly returning host job handles and using short polling
+calls in separate programs reduces exposure, but is not guaranteed by the bridge.
+
+Ending an ACP prompt or reporting a failed tool while its host result is still
+pending closes the session and invalidates the result rather than fabricating a
+successful completion or retrying a possibly executed tool. An upstream
+`tool_timeout` is reported as `runtime_tool_timeout`, without forwarding raw
+runtime error text. Other failures use `runtime_tool_failed` or
+`runtime_stopped_with_pending_tool`. The relay's own loopback HTTP timeout follows
+the configured bridge host-result deadline with a ten-second margin.
+
+Session cleanup runs in an owned, shielded task. Cancelling an HTTP request or a
+second close caller cannot cancel process cleanup. Startup retains ownership of
+a subprocess even if its caller is cancelled before spawning finishes. Cleanup
+signals the runtime's process group even after the parent exits, escalates to
+SIGKILL for remaining group members, cancels reader/prompt tasks and removes the
+private directory and session slot. No prompt is replayed.
+
+ACP response shapes are validated before removing their pending futures.
+Malformed errors and updates settle pending requests through a sanitized protocol
+error instead of throwing an unhandled reader exception. In-memory diagnostics
+retain up to 128 hashed conversation closure reasons and 32 diagnostic events;
+this explains failed retries but is not session persistence. Immediate HTTP
+admission errors keep their original 4xx status even when SSE was requested.
 
 Tool replies can include chronological host updates in the same request. Exactly
 one result must match the outstanding delivered call. New system, developer and
@@ -52,6 +96,13 @@ tool routing. They do not establish the original cause of every historical
 DeepSeek transcript mismatch. Prefix rewriting, context compaction and changed
 tool sets still fail explicitly; no history checks were disabled to make these
 tests pass. Multi-day reliability remains unmeasured.
+
+The 2026-12-06 local regression suite adds progressing multi-tool turns beyond a
+scaled response deadline, slow-start/slow-cleanup isolation, orphan-child cleanup,
+malformed ACP frames, cancellation during spawn and cleanup, HTTP disconnects
+before and after SSE headers, per-tool timeouts, closure-cause retention, and
+correct HTTP status for immediate SSE failures. `scripts/verify_long_turn.py` is
+an explicit paid check for a real turn lasting over ten minutes; CI never runs it.
 
 The model registry is explicit. Each ACP session selects and acknowledges both
 its model and its resolved effort, including default effort, so a previous

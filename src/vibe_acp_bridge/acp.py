@@ -30,20 +30,26 @@ class ACP:
         self.serial = 0
         self.reader: asyncio.Task | None = None
         self.drain: asyncio.Task | None = None
+        self.spawn: asyncio.Task | None = None
+        self.closer: asyncio.Task | None = None
         self.closed = False
         self.denied_permissions = 0
 
     async def start(self) -> dict:
-        self.process = await asyncio.create_subprocess_exec(
-            *self.command,
-            cwd=self.cwd,
-            env=self.env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=8 * 1024 * 1024,
-            start_new_session=True,
+        self.spawn = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *self.command,
+                cwd=self.cwd,
+                env=self.env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=8 * 1024 * 1024,
+                start_new_session=True,
+            )
         )
+        # A cancelled caller must not lose ownership of a process still being spawned.
+        self.process = await asyncio.shield(self.spawn)
         self.reader = asyncio.create_task(self._read())
         self.drain = asyncio.create_task(self._drain_stderr())
         result = await self.call(
@@ -73,7 +79,13 @@ class ACP:
                 message = json.loads(line)
                 if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                     raise ValueError("Invalid RPC frame")
+                if "id" in message and type(message["id"]) not in (int, str):
+                    raise ValueError("Invalid RPC identifier")
                 if "method" in message:
+                    if not isinstance(message["method"], str) or not isinstance(
+                        message.get("params", {}), dict
+                    ):
+                        raise ValueError("Invalid RPC method or params")
                     if "id" in message:
                         if message["method"] == "session/request_permission":
                             self.denied_permissions += 1
@@ -98,20 +110,31 @@ class ACP:
                     elif message["method"] == "session/update":
                         await self.update(message.get("params", {}))
                 elif "id" in message:
-                    future = self.pending.pop(message["id"], None)
+                    # Validate before removing the pending future. Malformed responses
+                    # must settle it through the failure path, never strand it.
+                    if "error" in message:
+                        error = message["error"]
+                        if not isinstance(error, dict) or type(error.get("code")) is not int:
+                            raise ValueError("Invalid RPC error")
+                    elif not isinstance(message.get("result"), dict):
+                        raise ValueError("Invalid RPC result")
+                    future = self.pending.get(message["id"])
                     if future is not None and not future.done():
                         if "error" in message:
                             # Do not relay upstream exception text: it can contain credentials.
-                            code = message["error"].get("code")
+                            code = message["error"]["code"]
                             future.set_exception(
                                 BridgeError(f"Vibe ACP rejected the request (code {code}).")
                             )
-                        elif isinstance(message.get("result"), dict):
-                            future.set_result(message["result"])
                         else:
-                            future.set_exception(BridgeError("Invalid ACP result."))
-        except (ValueError, TypeError, KeyError, asyncio.LimitOverrunError, BridgeError):
-            failure = BridgeError("Malformed or oversized Vibe ACP output; session closed.")
+                            future.set_result(message["result"])
+                        self.pending.pop(message["id"], None)
+        except Exception:
+            # Neither malformed upstream fields nor callback exceptions may leak
+            # upstream text or escape cleanup through the reader task.
+            failure = BridgeError(
+                "Malformed or oversized Vibe ACP output; session closed.", 502, "malformed_acp"
+            )
         except asyncio.CancelledError:
             pass
         finally:
@@ -130,7 +153,7 @@ class ACP:
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise BridgeError("Vibe process disconnected; no automatic replay.", 409) from exc
 
-    async def call(self, method: str, params: dict, timeout: float = 600) -> dict[str, Any]:  # noqa: ASYNC109 -- per-RPC deadline
+    async def call(self, method: str, params: dict, timeout: float | None = 600) -> dict[str, Any]:  # noqa: ASYNC109 -- per-RPC deadline
         self.serial += 1
         identifier = self.serial
         future = asyncio.get_running_loop().create_future()
@@ -148,28 +171,46 @@ class ACP:
             self.pending.pop(identifier, None)
 
     async def close(self, session_id: str | None = None):
+        if self.closer is None:
+            self.closer = asyncio.create_task(self._close(session_id))
+        await asyncio.shield(self.closer)
+
+    async def _close(self, session_id: str | None):
         if session_id and not self.closed:
             with contextlib.suppress(Exception):
-                await self.send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": {"sessionId": session_id},
-                    }
+                await asyncio.wait_for(
+                    self.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": session_id},
+                        }
+                    ),
+                    0.5,
                 )
+        self.closed = True
+        if self.spawn is not None:
+            with contextlib.suppress(Exception):
+                self.process = await self.spawn
         process = self.process
-        if process and process.returncode is None:
+        if process:
+            # Descendants can outlive the ACP parent, including a blocked MCP relay.
+            # Signal the owned group even when the parent has already exited.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGTERM)
             try:
                 await asyncio.wait_for(process.wait(), 3)
             except TimeoutError:
+                pass
+            finally:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-                await process.wait()
+            await process.wait()
         for task in (self.reader, self.drain):
             if task and task is not asyncio.current_task():
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        self.closed = True
+                await asyncio.gather(task, return_exceptions=True)
+        for future in self.pending.values():
+            if not future.done():
+                future.set_exception(BridgeError("Vibe session closed.", 409, "session_closed"))
+        self.pending.clear()

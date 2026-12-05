@@ -1,9 +1,13 @@
 """Protocol fixture, not an inference implementation. No external network."""
 
 import json
+import os
+import subprocess
 import sys
 import threading
+import time
 import urllib.request
+from pathlib import Path
 
 session = "fake-session"
 options = [
@@ -38,9 +42,33 @@ def update(text):
 def prompt(message):
     global permission_prompt
     text = message["params"]["prompt"][0]["text"]
+    for marker, bad in {
+        "BAD_ERROR_NULL": {"id": message["id"], "error": None},
+        "BAD_ERROR_LIST": {"id": message["id"], "error": []},
+        "BAD_ERROR_CODE": {"id": message["id"], "error": {"code": "PRIVATE_UPSTREAM_DETAIL"}},
+        "BAD_REPLY_ID": {"id": [], "result": {}},
+        "BAD_UPDATE": {
+            "method": "session/update",
+            "params": {"sessionId": session, "update": None},
+        },
+    }.items():
+        if marker in text:
+            send(bad)
+            return
+    if "EXIT_WITH_CHILD" in text:
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        Path("child.pid").write_text(str(child.pid))
+        os._exit(0)
     if "EXIT_NOW" in text:
-        import os
-
         os._exit(0)
     if "WAIT_FOREVER" in text:
         return
@@ -64,7 +92,7 @@ def prompt(message):
         return
     if "REPORT_MODEL" in text:
         update(json.dumps({option["id"]: option["currentValue"] for option in options}))
-    elif "TOOL_ROUNDTRIP" in text:
+    elif "TOOL_ROUNDTRIP" in text or "MULTI_TOOLS" in text:
         with open(servers[0]["args"][-1]) as f:
             descriptor = json.load(f)
         call = urllib.request.Request(
@@ -75,8 +103,35 @@ def prompt(message):
                 "Content-Type": "application/json",
             },
         )
-        with urllib.request.urlopen(call, timeout=10) as result:
-            result = json.load(result)
+        if "END_WITH_TOOL_PENDING" in text or "FAIL_WITH_TOOL_PENDING" in text:
+
+            def finish_early():
+                while not Path("finish-pending").exists():
+                    time.sleep(0.01)
+                if "FAIL_WITH_TOOL_PENDING" in text:
+                    send(
+                        {
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session,
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "fixture",
+                                    "status": "failed",
+                                    "rawOutput": {"error": {"code": "tool_timeout"}}
+                                    if "PROGRAM_TIMEOUT" in text
+                                    else None,
+                                },
+                            },
+                        }
+                    )
+                else:
+                    send({"id": message["id"], "result": {"stopReason": "end_turn"}})
+
+            threading.Thread(target=finish_early, daemon=True).start()
+        for _ in range(3 if "MULTI_TOOLS" in text else 1):
+            with urllib.request.urlopen(call, timeout=10) as result:
+                result = json.load(result)
         update("tool returned: " + "\n".join(part["text"] for part in result["content"]))
     else:
         update("fixture answer")

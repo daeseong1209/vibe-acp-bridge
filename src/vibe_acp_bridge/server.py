@@ -12,6 +12,7 @@ from .models import MODELS
 from .session import Manager
 
 MANAGER = web.AppKey("manager", Manager)
+SSE_KEEPALIVE_SECONDS = 10
 
 
 def create_app(manager: Manager, token: str) -> web.Application:
@@ -72,7 +73,11 @@ def create_app(manager: Manager, token: str) -> web.Application:
                     {
                         "id": s.id,
                         "model": s.model,
-                        "state": "busy"
+                        "state": "closing"
+                        if s.closed
+                        else "starting"
+                        if s.starting
+                        else "busy"
                         if s.lock.locked()
                         else "waiting_for_tool"
                         if s.answers
@@ -135,11 +140,16 @@ def create_app(manager: Manager, token: str) -> web.Application:
                 "X-Accel-Buffering": "no",
             }
         )
-        await response.prepare(request)
         task = asyncio.create_task(manager.complete(body))
         try:
+            # Admission/validation failures must retain their HTTP 4xx status.
+            # Once a long operation needs keepalives, later failures use SSE.
+            await asyncio.wait({task}, timeout=SSE_KEEPALIVE_SECONDS)
+            if task.done():
+                task.result()
+            await response.prepare(request)
             while not task.done():
-                await asyncio.wait({task}, timeout=10)
+                await asyncio.wait({task}, timeout=SSE_KEEPALIVE_SECONDS)
                 if not task.done():
                     await response.write(b": keepalive\n\n")
             result = await task
@@ -161,6 +171,8 @@ def create_app(manager: Manager, token: str) -> web.Application:
                 )
             await response.write(b"data: [DONE]\n\n")
         except BridgeError as exc:
+            if not response.prepared:
+                raise
             await response.write(
                 (
                     "data: "

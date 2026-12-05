@@ -48,7 +48,9 @@ def main():
                     try:
                         # Ignore inherited proxy variables for this local-only channel.
                         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                        with opener.open(call, timeout=610) as response:
+                        with opener.open(
+                            call, timeout=descriptor.get("timeout_seconds", 610)
+                        ) as response:
                             result = json.load(response)
                     except (OSError, ValueError, urllib.error.URLError):
                         result = {

@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -40,13 +41,18 @@ def normalize_messages(messages) -> list[dict]:
         raise BridgeError("messages must contain 1–2048 messages.", 400)
     normalized = []
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in {
-            "system",
-            "developer",
-            "user",
-            "assistant",
-            "tool",
-        }:
+        if (
+            not isinstance(message, dict)
+            or not isinstance(message.get("role"), str)
+            or message["role"]
+            not in {
+                "system",
+                "developer",
+                "user",
+                "assistant",
+                "tool",
+            }
+        ):
             raise BridgeError("Invalid message role.", 400)
         item = {"role": message["role"], "content": text_content(message.get("content"))}
         if item["role"] == "tool":
@@ -118,6 +124,9 @@ class Session:
         self.answers: dict[str, asyncio.Future] = {}
         self.delivered: set[str] = set()
         self.task: asyncio.Task | None = None
+        self.startup: asyncio.Task | None = None
+        self.starting = True
+        self.closer: asyncio.Task | None = None
         self.lock = asyncio.Lock()
         self.updated = time.monotonic()
         self.sequence = 0
@@ -149,23 +158,28 @@ class Session:
                     "url": f"{self.manager.origin}/internal/{self.id}",
                     "token": self.token,
                     "tools": mcp_tools,
+                    "timeout_seconds": self.manager.tool_timeout + 10,
                 }
             )
         )
         descriptor.chmod(0o600)
         await self.acp.start()
-        mcp_servers = []
-        if self.tools:
-            mcp_servers.append(
-                {
-                    "name": "bridge",
-                    "command": sys.executable,
-                    "args": [str(Path(__file__).with_name("host_tools.py")), str(descriptor)],
-                    "env": [],
-                }
-            )
         result = await self.acp.call(
-            "session/new", {"cwd": str(self.directory), "mcpServers": mcp_servers}, timeout=60
+            "session/new",
+            {
+                "cwd": str(self.directory),
+                "mcpServers": [
+                    {
+                        "name": "bridge",
+                        "command": sys.executable,
+                        "args": [str(Path(__file__).with_name("host_tools.py")), str(descriptor)],
+                        "env": [],
+                    }
+                ]
+                if self.tools
+                else [],
+            },
+            timeout=60,
         )
         self.session_id = result.get("sessionId")
         if not isinstance(self.session_id, str):
@@ -173,8 +187,13 @@ class Session:
         self.options = result.get("configOptions", [])
         await self.set_option("model", self.model)
         await self.set_option("thinking", "off" if self.effort == "none" else self.effort)
+        self.starting = False
 
     async def set_option(self, option_id: str, value: str):
+        if not isinstance(self.options, list) or not all(
+            isinstance(option, dict) for option in self.options
+        ):
+            raise BridgeError("Invalid Vibe config options.", 502, "malformed_acp")
         offered = next((option for option in self.options if option.get("id") == option_id), None)
         if offered is None:
             raise BridgeError(f"Vibe does not expose the required {option_id} option.")
@@ -184,6 +203,8 @@ class Session:
             timeout=30,
         )
         options = result.get("configOptions", [])
+        if not isinstance(options, list) or not all(isinstance(option, dict) for option in options):
+            raise BridgeError("Invalid Vibe config acknowledgement.", 502, "malformed_acp")
         actual = next(
             (option.get("currentValue") for option in options if option.get("id") == option_id),
             None,
@@ -198,10 +219,32 @@ class Session:
         if self.session_id and params.get("sessionId") != self.session_id:
             raise BridgeError("ACP notification belongs to another session.")
         update = params.get("update", {})
+        if not isinstance(update, dict):
+            raise BridgeError("Invalid ACP update.", 502, "malformed_acp")
         if update.get("sessionUpdate") in {"tool_call", "tool_call_update"}:
             self.runtime_tool_updates += 1
+            if update.get("status") == "failed" and any(
+                not future.done() for future in self.answers.values()
+            ):
+                output = update.get("rawOutput")
+                error = output.get("error") if isinstance(output, dict) else None
+                timed_out = isinstance(error, dict) and error.get("code") == "tool_timeout"
+                self.begin_close(
+                    BridgeError(
+                        (
+                            "Official Vibe timed out a tool program (60-second limit in 3.2.1). "
+                            "Use short host-tool waits and check existing work before starting a new conversation."
+                            if timed_out
+                            else "Vibe failed while waiting for the host tool. Start a new conversation; do not replay the tool."
+                        ),
+                        502,
+                        "runtime_tool_timeout" if timed_out else "runtime_tool_failed",
+                    )
+                )
         if update.get("sessionUpdate") == "agent_message_chunk":
             content = update.get("content", {})
+            if not isinstance(content, dict):
+                raise BridgeError("Invalid ACP content.", 502, "malformed_acp")
             if content.get("type") == "text" and isinstance(content.get("text"), str):
                 self.text_size += len(content["text"])
                 if self.text_size > 2_000_000:
@@ -213,8 +256,19 @@ class Session:
             result = await self.acp.call(
                 "session/prompt",
                 {"sessionId": self.session_id, "prompt": [{"type": "text", "text": prompt}]},
-                timeout=self.manager.turn_timeout,
+                # This RPC spans all host tool rounds. Response inactivity is
+                # bounded in complete(); each host result has its own deadline.
+                timeout=None,
             )
+            if any(not future.done() for future in self.answers.values()):
+                self.begin_close(
+                    BridgeError(
+                        "Vibe stopped before receiving the host tool result. Start a new conversation; do not replay the tool.",
+                        502,
+                        "runtime_stopped_with_pending_tool",
+                    )
+                )
+                return
             await self.events.put(("done", result))
         except Exception as exc:
             await self.events.put(
@@ -252,10 +306,16 @@ class Session:
             )
         )
         try:
-            return await asyncio.wait_for(asyncio.shield(future), 600)
+            return await asyncio.wait_for(asyncio.shield(future), self.manager.tool_timeout)
         except TimeoutError as exc:
-            await self.close()
-            raise BridgeError("Host tool result timed out; session closed.", 504) from exc
+            error = BridgeError("Host tool result timed out; session closed.", 504, "tool_timeout")
+            await self.close(error)
+            raise error from exc
+        except asyncio.CancelledError:
+            self.begin_close(
+                BridgeError("Host tool relay disconnected.", 409, "relay_disconnected")
+            )
+            raise
         finally:
             self.answers.pop(call_id, None)
 
@@ -336,12 +396,19 @@ class Session:
                         self.events.get(), self.manager.turn_timeout
                     )
                 except TimeoutError as exc:
-                    await self.close()
-                    raise BridgeError("No ACP response before the deadline.", 504) from exc
+                    error = BridgeError(
+                        "No ACP response before the inactivity deadline.", 504, "response_timeout"
+                    )
+                    await self.close(error)
+                    raise error from exc
+                if self.closed:
+                    raise BridgeError(
+                        "Session was closed. Start a new conversation.", 409, "session_closed"
+                    )
                 if kind == "text":
                     parts.append(value)
                 elif kind == "error":
-                    await self.close()
+                    await self.close(value)
                     raise value
                 elif kind in {"tool", "done"}:
                     message = {"role": "assistant", "content": "".join(parts)}
@@ -359,19 +426,35 @@ class Session:
                     self.updated = time.monotonic()
                     return message, reason
 
-    async def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        for future in self.answers.values():
-            if not future.done():
-                future.cancel()
-        await self.acp.close(self.session_id)
-        if self.task:
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
-        shutil.rmtree(self.directory, ignore_errors=True)
+    def begin_close(self, reason: BridgeError | None = None) -> asyncio.Task:
+        if self.closer is None:
+            self.closed = True
+            reason = reason or BridgeError("Session explicitly closed.", 409, "session_closed")
+            self.manager.note_closed(self, reason)
+            with contextlib.suppress(asyncio.QueueFull):
+                self.events.put_nowait(("error", reason))
+            self.closer = asyncio.create_task(self._close())
+        return self.closer
+
+    async def close(self, reason: BridgeError | None = None):
+        # Cleanup belongs to the session, not to a possibly disconnected HTTP caller.
+        await asyncio.shield(self.begin_close(reason))
+
+    async def _close(self):
+        try:
+            if self.startup and not self.startup.done():
+                self.startup.cancel()
+                await asyncio.gather(self.startup, return_exceptions=True)
+            for future in list(self.answers.values()):
+                if not future.done():
+                    future.cancel()
+            await self.acp.close(self.session_id)
+        finally:
+            if self.task:
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+            shutil.rmtree(self.directory, ignore_errors=True)
+            self.manager.sessions.pop(self.id, None)
 
 
 class Manager:
@@ -383,16 +466,23 @@ class Manager:
         turn_timeout: float = 600,
         max_sessions: int = 8,
         idle_timeout: float = 900,
+        tool_timeout: float = 600,
     ):
         self.root, self.command, self.origin = root, command, origin
         self.turn_timeout = turn_timeout
-        if not 1 <= max_sessions <= 32 or idle_timeout <= 0:
-            raise ValueError("max_sessions must be 1–32 and idle_timeout must be positive")
+        if not 1 <= max_sessions <= 32 or any(
+            not math.isfinite(value) or value <= 0
+            for value in (idle_timeout, turn_timeout, tool_timeout)
+        ):
+            raise ValueError("max_sessions must be 1–32 and timeouts must be finite and positive")
         self.max_sessions, self.idle_timeout = max_sessions, idle_timeout
+        self.tool_timeout = tool_timeout
         self.sessions: dict[str, Session] = {}
         self.create_lock = asyncio.Lock()
+        self.start_lock = asyncio.Lock()
         self.replies: dict[str, dict] = {}
         self.diagnostics: deque[dict] = deque(maxlen=32)
+        self.closed_reasons: dict[str, str] = {}
         self.ledger = root / "seen-conversations.json"
         if self.ledger.is_symlink():
             raise BridgeError("Conversation ledger must not be a symlink.", 500)
@@ -432,27 +522,54 @@ class Manager:
             }
         )
 
+    def note_closed(self, session: Session, reason: BridgeError):
+        digest = hashlib.sha256(session.key.encode()).hexdigest()
+        self.closed_reasons[digest] = reason.code
+        if len(self.closed_reasons) > 128:
+            self.closed_reasons.pop(next(iter(self.closed_reasons)))
+        self.diagnostics.append(
+            {
+                "code": "session_closed",
+                "reason": reason.code,
+                "session_id": session.id,
+                "model": session.model,
+            }
+        )
+
     async def reap(self):
+        retiring = []
         async with self.create_lock:
-            await self._reap_locked()
+            for session in list(self.sessions.values()):
+                idle = (
+                    not session.starting
+                    and not session.lock.locked()
+                    and not session.answers
+                    and (not session.task or session.task.done())
+                )
+                if session.closed or session.acp.closed:
+                    retiring.append(session.begin_close())
+                elif idle and time.monotonic() - session.updated > self.idle_timeout:
+                    retiring.append(
+                        session.begin_close(
+                            BridgeError(
+                                "Completed session expired after inactivity.", 409, "idle_expired"
+                            )
+                        )
+                    )
+        # Never hold admission while a subprocess exits or a caller disconnects.
+        if retiring:
+            await asyncio.gather(*(asyncio.shield(task) for task in retiring))
 
-    async def _reap_locked(self):
-        for session in list(self.sessions.values()):
-            idle = (
-                not session.lock.locked()
-                and not session.answers
-                and (not session.task or session.task.done())
-            )
-            if (
-                session.closed
-                or session.acp.closed
-                or (idle and time.monotonic() - session.updated > self.idle_timeout)
-            ):
-                await self.release(session)
+    async def release(self, session: Session, reason: BridgeError | None = None):
+        await session.close(reason)
 
-    async def release(self, session: Session):
-        await session.close()
-        self.sessions.pop(session.id, None)
+    async def _start(self, session: Session):
+        # Vibe persists model selections in a shared profile. Serialize only
+        # startup, not requests for established conversations.
+        async with self.start_lock:
+            if session.closed:
+                raise BridgeError("Session closed during startup.", 409, "session_closed")
+            await session.start()
 
     def record_conversation(self, key: str):
         digest = hashlib.sha256(key.encode()).hexdigest()
@@ -509,8 +626,10 @@ class Manager:
                     409,
                 )
             return cached
+        if not any(session.key == key for session in self.sessions.values()):
+            await self.reap()
+        created = False
         async with self.create_lock:
-            await self._reap_locked()
             candidates = [session for session in self.sessions.values() if session.key == key]
             if len(candidates) > 1:
                 raise BridgeError(
@@ -518,12 +637,23 @@ class Manager:
                 )
             if candidates:
                 session = candidates[0]
+                if session.starting and not session.closed:
+                    raise BridgeError(
+                        "This conversation is still starting.", 409, "conversation_busy"
+                    )
                 if session.model != model or session.tools != tools or session.effort != effort:
                     raise BridgeError(
                         "Model, tools, or effort changed within this conversation; start a new conversation.",
                         409,
                     )
             else:
+                digest = hashlib.sha256(key.encode()).hexdigest()
+                if digest in self.closed_reasons:
+                    raise BridgeError(
+                        f"Previous Vibe session closed ({self.closed_reasons[digest]}). Start a new conversation; no work was replayed.",
+                        409,
+                        "session_closed",
+                    )
                 if any(item["role"] in {"assistant", "tool"} for item in messages):
                     raise BridgeError(
                         "A missing Vibe session cannot safely resume this transcript. Start a new conversation.",
@@ -550,21 +680,34 @@ class Manager:
                 self.record_conversation(key)
                 session = Session(self, model, tools, effort, key)
                 self.sessions[session.id] = session
-                try:
-                    await session.start()
-                except BaseException:
-                    await session.close()
-                    self.sessions.pop(session.id, None)
-                    raise
+                session.startup = asyncio.create_task(self._start(session))
+                created = True
         try:
+            if created:
+                try:
+                    await asyncio.shield(session.startup)
+                except asyncio.CancelledError:
+                    if session.closed:
+                        raise BridgeError(
+                            "Session closed during startup.", 409, "session_closed"
+                        ) from None
+                    raise
             message, reason = await session.complete(messages)
         except asyncio.CancelledError:
-            await self.release(session)
+            await self.release(
+                session, BridgeError("Client disconnected.", 409, "client_disconnected")
+            )
             raise
         except BridgeError as exc:
             if exc.code != "conversation_busy":
-                await self.release(session)
+                await self.release(session, exc)
             raise
+        except Exception as exc:
+            error = BridgeError(
+                "Bridge session failed; start a new conversation.", 502, "session_error"
+            )
+            await self.release(session, error)
+            raise error from exc
         reply = {
             "id": "chatcmpl_vab_" + secrets.token_hex(12),
             "object": "chat.completion",
@@ -578,4 +721,4 @@ class Manager:
         return reply
 
     async def close(self):
-        await asyncio.gather(*(session.close() for session in self.sessions.values()))
+        await asyncio.gather(*(session.close() for session in list(self.sessions.values())))

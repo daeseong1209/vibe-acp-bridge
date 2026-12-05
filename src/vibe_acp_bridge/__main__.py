@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -33,6 +34,15 @@ def main():
     parser.add_argument(
         "--idle-timeout", type=float, default=900, help="Completed-session idle timeout in seconds"
     )
+    parser.add_argument(
+        "--response-timeout",
+        type=float,
+        default=600,
+        help="ACP response inactivity limit in seconds",
+    )
+    parser.add_argument(
+        "--tool-timeout", type=float, default=600, help="Limit for each host tool result in seconds"
+    )
     args = parser.parse_args()
     if args.upgrade_profile and args.command != "init":
         parser.error("--upgrade-profile is only valid with init")
@@ -48,6 +58,11 @@ def main():
     validate_state(root)
     if not 1024 <= args.port <= 65535:
         parser.error("port must be 1024–65535")
+    if not 1 <= args.max_sessions <= 32 or any(
+        not math.isfinite(value) or value <= 0
+        for value in (args.idle_timeout, args.response_timeout, args.tool_timeout)
+    ):
+        parser.error("max-sessions must be 1–32; timeouts must be finite and positive")
     runtime = subprocess.run(
         [args.vibe_command, "--version"], capture_output=True, text=True, timeout=15, check=True
     )
@@ -61,6 +76,8 @@ def main():
         f"http://127.0.0.1:{args.port}",
         max_sessions=args.max_sessions,
         idle_timeout=args.idle_timeout,
+        turn_timeout=args.response_timeout,
+        tool_timeout=args.tool_timeout,
     )
     if args.command == "doctor":
 

@@ -121,14 +121,18 @@ can show the existing Mistral account's budget on the Vibe Acp card in OpenCodex
 
 - `GET /health`: authenticated health and allocated session count.
 - `GET /v1/models`: the supported model routes and reasoning efforts.
-- `GET /v1/sessions`: authenticated session IDs, models, busy/waiting/idle state, tool counters and bounded content-free mismatch diagnostics. No prompts, arguments, conversation keys or credentials are returned.
+- `GET /v1/sessions`: authenticated session IDs, models, starting/busy/waiting/idle/closing state, tool counters and bounded content-free diagnostics, including closure reasons. No prompts, arguments, conversation keys or credentials are returned.
 - `DELETE /v1/sessions/{id}`: explicitly close a selected conversation and its runtime, freeing its slot. Its conversation ID cannot be replayed afterward.
 - `POST /v1/chat/completions`: text messages, `n=1`, automatic sequential function calls, optional `reasoning_effort`.
-- `stream=true` returns SSE with keepalives. Output is currently buffered until a tool handoff or turn completion; it is not token-by-token streaming.
+- `stream=true` returns SSE with keepalives. Immediate admission and validation failures retain their HTTP 4xx status; failures after streaming starts are SSE errors. Output is currently buffered until a tool handoff or turn completion; it is not token-by-token streaming.
 - Eight retained conversations by default (`--max-sessions 1..32`), one in-flight request per conversation, one outstanding host tool call. This is a bridge resource limit, not a Mistral subscription limit.
 - Terminal errors while processing a conversation release its slot immediately. Rejected requests that change its model, tools or effort leave the original session available. A background check runs every 30 seconds and removes completed conversations idle for 15 minutes (`--idle-timeout` seconds). Continuing after that expiry requires a new conversation. In-flight requests and pending host tools are never evicted as idle. Use the authenticated session API to close a finished task sooner.
 - A tool result must match the exact call ID and conversation history. Replaying a completed tool call is refused.
 - A matching result may arrive with new system, developer or user messages, such as Codex command-session updates. The relay preserves actual tool output in its first content block and puts these host messages in a separate, role-labeled block. Extra or unrelated tool results remain errors.
+- A progressing task has no cumulative ten-minute deadline. `--response-timeout` (default 600 seconds) bounds inactivity while awaiting ACP response events; `--tool-timeout` (default 600 seconds) independently bounds each host tool result. Both limits must be finite and positive. These bridge deadlines are separate from completed-session idle expiry and do not override shorter limits inside the official runtime.
+- **Known upstream limit: long blocking host tools can still fail.** Official Vibe 3.2.1 hard-codes a 60-second budget for a tool program, in addition to its default 60-second MCP call timeout. A live test failed with `tool_timeout` after the MCP configuration was increased, confirming that changing the bridge/MCP timeout alone cannot remove the program limit. Prefer host operations that yield a job handle promptly, followed by short polling calls in separate programs. This is a usage mitigation, not a guarantee. If Vibe ends or fails while a host result is pending, the bridge closes the conversation explicitly (`runtime_tool_timeout`, `runtime_tool_failed`, or `runtime_stopped_with_pending_tool`); it never reports that late result as consumed or replays the tool.
+- Runtime startup and shutdown do not hold the conversation admission lock. New runtimes still start sequentially to protect Vibe's shared model-selection profile. Disconnects cannot cancel cleanup midway; cleanup also terminates remaining members of the owned process group when their ACP parent has already exited.
+- The most recent 128 closure reasons are retained in memory under hashed conversation IDs. A retry can report `response_timeout`, `tool_timeout`, `client_disconnected`, `idle_expired`, or another closure code instead of only reporting a missing session. This diagnostic cache does not restore sessions and is lost on restart.
 - No automatic prompt replay after crashes, timeouts, cancellation, or loss of a session. Session continuity is in memory; restarting the bridge requires a new conversation. The bridge does not claim portable Codex↔Vibe saved sessions.
 - Identical requests within a conversation are treated as retries and share a bounded response cache. Use a new conversation ID for a fresh independent attempt.
 - Image/audio input and non-function tools are rejected. Sampling settings and per-request token caps are not mapped onto ACP; this preview is not a full OpenAI API implementation. It does not report fabricated token usage.
@@ -146,6 +150,18 @@ uv run python -m unittest discover -s tests -v
 ```
 
 Tests use a local ACP fixture and need no account, API key, or paid inference. Real-runtime and billing tests are manual and opt-in. CI must never consume a subscription automatically.
+
+To manually exercise the former cumulative ten-minute failure with an authenticated,
+running bridge, use the opt-in probe below. It performs paid inference, makes 24
+harmless fixture calls, delays their results for a total of 620 seconds, verifies
+the final answer and closes its own session. Repeat with `--model zai-glm-5-3` to
+check GLM. Each call waits about 26 seconds and requests a separate runtime program;
+this tests total turn duration, not support for an individual tool blocking over
+60 seconds. It uses only the local bridge token and never reads provider credentials.
+
+```sh
+uv run python scripts/verify_long_turn.py --model deepseek-v4-1-flash-1017
+```
 
 ## 한국어
 
