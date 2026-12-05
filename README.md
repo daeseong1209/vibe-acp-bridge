@@ -21,6 +21,8 @@ The bridge does not call Mistral's inference API or imitate Vibe request metadat
 - GLM ACP option acknowledgement passed for `low`, `high`, and `max` on all three routes. Paid tool-roundtrip tests covered GLM 5.3 at `low`, Flash at `max`, and Flash `vibe-free` at `high`. Vibe usage also increased during the `vibe-free` probe; do not infer zero cost from the route's name.
 - Follow-up tests on 2026-12-05 used actual Codex 0.174.0 through OpenCodex 2.100.14. DeepSeek (`none`) and GLM 5.3 (`low`) each completed three separate host shell calls and returned the required final marker. Neither session recorded denied native permissions or history mismatches. A separate GLM test confirmed that a tool result accompanied by a new developer message reaches the official runtime and affects the final answer. These bounded tests cover the repaired tool handoff, not arbitrary long-running conversations or context compaction.
 
+- On 2026-12-06, the manual long-turn probe completed 24 sequential fixture calls with 620 seconds of total host-result delay: DeepSeek finished in 715.4 seconds and GLM 5.3 in 669.3 seconds, both with the exact final marker. Each individual tool wait was about 26 seconds. This verifies a progressing turn beyond ten minutes, not support for an individual tool blocking over the upstream 60-second limit. The local regression suite has 55 Python tests; CI passes on Python 3.12 and 3.13, plus 13 quota-link tests.
+
 ## Install and authenticate
 
 Install `uv`, clone this repository, then:
