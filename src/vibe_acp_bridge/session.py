@@ -129,6 +129,9 @@ class Session:
         self.closer: asyncio.Task | None = None
         self.lock = asyncio.Lock()
         self.updated = time.monotonic()
+        self.response_activity = self.updated
+        self.runtime_events = 0
+        self.last_runtime_event: str | None = None
         self.sequence = 0
         self.session_id: str | None = None
         self.directory = Path(tempfile.mkdtemp(prefix="session-", dir=manager.root))
@@ -221,6 +224,13 @@ class Session:
         update = params.get("update", {})
         if not isinstance(update, dict):
             raise BridgeError("Invalid ACP update.", 502, "malformed_acp")
+        event = update.get("sessionUpdate")
+        if event in {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}:
+            # Reasoning/status progress is activity even when it is not user-visible
+            # text. Retain only its type/count, never the reasoning content.
+            self.response_activity = time.monotonic()
+            self.runtime_events += 1
+            self.last_runtime_event = event
         if update.get("sessionUpdate") in {"tool_call", "tool_call_update"}:
             self.runtime_tool_updates += 1
             if update.get("status") == "failed" and any(
@@ -390,12 +400,16 @@ class Session:
                 )
                 self.task = asyncio.create_task(self.run_prompt(prompt))
             parts = []
+            self.response_activity = time.monotonic()
             while True:
+                remaining = self.manager.turn_timeout - (time.monotonic() - self.response_activity)
                 try:
-                    kind, value = await asyncio.wait_for(
-                        self.events.get(), self.manager.turn_timeout
-                    )
+                    kind, value = await asyncio.wait_for(self.events.get(), max(0.001, remaining))
                 except TimeoutError as exc:
+                    if time.monotonic() - self.response_activity < self.manager.turn_timeout:
+                        # Non-text ACP notifications can refresh the deadline while
+                        # this request waits for a deliverable message/tool/result.
+                        continue
                     error = BridgeError(
                         "No ACP response before the inactivity deadline.", 504, "response_timeout"
                     )
@@ -533,6 +547,9 @@ class Manager:
                 "reason": reason.code,
                 "session_id": session.id,
                 "model": session.model,
+                "response_idle_seconds": round(time.monotonic() - session.response_activity, 1),
+                "runtime_events": session.runtime_events,
+                "last_runtime_event": session.last_runtime_event,
             }
         )
 

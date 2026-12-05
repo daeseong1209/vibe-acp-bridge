@@ -31,7 +31,9 @@ process cleanup outside the admission lock.
 
 The `session/prompt` RPC spans all host tool rounds and has no cumulative time
 limit. The host's outstanding completion request enforces an ACP-response
-inactivity deadline; the relay separately bounds each host-tool result wait.
+inactivity deadline, refreshed by message chunks, reasoning chunks and tool-status
+updates; reasoning text is not stored or forwarded. The relay separately bounds
+each host-tool result wait.
 Both default to 600 seconds and are configurable. This preserves limits for a
 stalled model or abandoned tool without terminating a progressing long task.
 
@@ -101,7 +103,10 @@ The 2026-12-06 local regression suite adds progressing multi-tool turns beyond a
 scaled response deadline, slow-start/slow-cleanup isolation, orphan-child cleanup,
 malformed ACP frames, cancellation during spawn and cleanup, HTTP disconnects
 before and after SSE headers, per-tool timeouts, closure-cause retention, and
-correct HTTP status for immediate SSE failures. `scripts/verify_long_turn.py` is
+correct HTTP status for immediate SSE failures. A follow-up reproduction showed
+that ignoring reasoning/status updates could falsely time out an active runtime;
+regressions now cover that progress and a real stall after progress stops. Closure
+diagnostics retain event type/count and elapsed idle time without reasoning text. `scripts/verify_long_turn.py` is
 an explicit paid check for a real turn lasting over ten minutes; CI never runs it.
 
 The model registry is explicit. Each ACP session selects and acknowledges both

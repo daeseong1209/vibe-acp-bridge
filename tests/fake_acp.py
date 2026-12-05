@@ -92,6 +92,25 @@ def prompt(message):
         return
     if "REPORT_MODEL" in text:
         update(json.dumps({option["id"]: option["currentValue"] for option in options}))
+    elif "THOUGHT_PROGRESS" in text or "STATUS_PROGRESS" in text:
+        for _ in range(8):
+            time.sleep(0.08)
+            progress = (
+                {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "PRIVATE_THOUGHT_FIXTURE"},
+                }
+                if "THOUGHT_PROGRESS" in text
+                else {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "fixture",
+                    "status": "in_progress",
+                }
+            )
+            send({"method": "session/update", "params": {"sessionId": session, "update": progress}})
+        if "STALL_AFTER_PROGRESS" in text:
+            return
+        update("fixture answer")
     elif "TOOL_ROUNDTRIP" in text or "MULTI_TOOLS" in text:
         with open(servers[0]["args"][-1]) as f:
             descriptor = json.load(f)

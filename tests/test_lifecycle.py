@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -94,6 +95,29 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
         self.assertEqual(next(iter(self.manager.sessions.values())).sequence, 3)
 
+    async def test_thought_and_tool_status_progress_reset_inactivity_without_exposing_thoughts(
+        self,
+    ):
+        self.manager.turn_timeout = 0.25
+        for marker in ("THOUGHT_PROGRESS", "STATUS_PROGRESS"):
+            with self.subTest(marker=marker):
+                response = await self.post(self.body(marker, marker))
+                self.assertEqual(response.status, 200)
+                reply = await response.json()
+                self.assertEqual(reply["choices"][0]["message"]["content"], "fixture answer")
+
+    async def test_timeout_after_reasoning_stops_records_only_activity_metadata(self):
+        self.manager.turn_timeout = 0.25
+        response = await self.post(self.body("THOUGHT_PROGRESS STALL_AFTER_PROGRESS"))
+        self.assertEqual(response.status, 504)
+        diagnostic = self.manager.diagnostics[-1]
+        self.assertEqual(diagnostic["reason"], "response_timeout")
+        self.assertEqual(diagnostic["last_runtime_event"], "agent_thought_chunk")
+        self.assertEqual(diagnostic["runtime_events"], 8)
+        self.assertGreaterEqual(diagnostic["response_idle_seconds"], 0.2)
+        self.assertNotIn("PRIVATE_THOUGHT_FIXTURE", json.dumps(diagnostic))
+        self.assertFalse(self.manager.sessions)
+
     async def test_slow_startup_does_not_block_existing_tool_results(self):
         body = await self.pending_tool()
         entered, release = asyncio.Event(), asyncio.Event()
@@ -114,7 +138,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(duplicate.status, 409)
                 self.assertEqual((await duplicate.json())["error"]["code"], "conversation_busy")
                 starting = next(s for s in self.manager.sessions.values() if s.key == "new")
-                starting.updated = 0
+                starting.updated = time.monotonic() - self.manager.idle_timeout - 1
                 await self.manager.reap()
                 self.assertFalse(starting.closed)
             finally:
@@ -125,7 +149,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.post(self.body(key="expired"))
         expired = next(iter(self.manager.sessions.values()))
         body = await self.pending_tool()
-        expired.updated = 0
+        expired.updated = time.monotonic() - self.manager.idle_timeout - 1
         entered, release = asyncio.Event(), asyncio.Event()
         original = expired.acp.close
 
