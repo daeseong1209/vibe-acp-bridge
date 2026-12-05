@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from .acp import ACP, BridgeError
+from .models import get_model
 from .runtime import runtime_environment
 
 
@@ -106,7 +107,8 @@ class Session:
     def __init__(
         self, manager, model: str, tools: list[dict], effort: str | None, key: str = "doctor"
     ):
-        self.manager, self.model, self.tools, self.effort = manager, model, tools, effort
+        self.manager, self.model, self.tools = manager, model, tools
+        self.effort = get_model(model).resolve_effort(effort)
         self.key = key
         self.id = secrets.token_hex(12)
         self.token = secrets.token_urlsafe(32)
@@ -168,8 +170,7 @@ class Session:
             raise BridgeError("Vibe did not return a session ID.")
         self.options = result.get("configOptions", [])
         await self.set_option("model", self.model)
-        if self.effort:
-            await self.set_option("thinking", self.effort)
+        await self.set_option("thinking", "off" if self.effort == "none" else self.effort)
 
     async def set_option(self, option_id: str, value: str):
         offered = next((option for option in self.options if option.get("id") == option_id), None)
@@ -383,15 +384,12 @@ class Manager:
                 400,
             )
         model = body.get("model")
-        if model != "mistral-large-4":
-            raise BridgeError("This preview exposes mistral-large-4 only.", 400)
+        spec = get_model(model)
         if body.get("n", 1) != 1 or body.get("tool_choice", "auto") not in ("auto", None):
             raise BridgeError("Only n=1 and automatic tool selection are supported.", 400)
         messages = normalize_messages(body.get("messages"))
         tools = normalize_tools(body.get("tools"))
-        effort = body.get("reasoning_effort")
-        if effort not in (None, "low", "medium", "high"):
-            raise BridgeError("Supported reasoning efforts: low, medium, high.", 400)
+        effort = spec.resolve_effort(body.get("reasoning_effort"))
         fingerprint = hashlib.sha256(
             compact([key, model, tools, effort, messages]).encode()
         ).hexdigest()

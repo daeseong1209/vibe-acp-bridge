@@ -17,6 +17,13 @@ The fixed profile enables only `bridge_*` MCP tools. The runtime's native filesy
 
 `prompt_cache_key` is used as an **exclusive conversation identifier**, not a shared cache grouping. The complete normalized history must extend the prior history. Tool-set, model, or reasoning changes require a new conversation. At most four sessions are retained, with a one-hour idle cutoff checked on new requests.
 
+The model registry is explicit. Each ACP session selects and acknowledges both
+its model and its resolved effort, including default effort, so a previous
+session's persisted selection is not inherited. Vibe 3.2.1 applies these picks
+to its session override layer as well as saving the user preference. The managed
+profile accepts only known model selections and efforts; tool and provider
+settings remain checked. DeepSeek's exposed `none` maps to ACP `off`.
+
 There is no transparent process restart, transcript reconstruction, or resume from disk. A failure or restart must not turn an already-executed tool into a second execution. Unknown bridge call IDs receive HTTP 409. A private atomic ledger retains only conversation-ID hashes and refuses reuse after a restart; it stores no prompts or credentials. A duplicate current request can reuse its cached response, but a completed function call is not re-emitted.
 
 ## Upgrade procedure

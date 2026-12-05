@@ -7,7 +7,8 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from vibe_acp_bridge.runtime import initialize_state
+from vibe_acp_bridge.acp import BridgeError
+from vibe_acp_bridge.runtime import LEGACY_PROFILE, initialize_state, validate_state
 from vibe_acp_bridge.server import create_app
 from vibe_acp_bridge.session import Manager
 
@@ -55,6 +56,82 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         body = self.body()
         body.pop("prompt_cache_key")
         self.assertEqual((await self.post(body)).status, 400)
+
+    async def test_models_are_selected_with_independent_efforts(self):
+        large = {**self.body("REPORT_MODEL"), "reasoning_effort": "high"}
+        deepseek = {
+            **self.body("REPORT_MODEL"),
+            "model": "deepseek-v4-1-flash-1017",
+            "prompt_cache_key": "deepseek-thread",
+        }
+        first = await (await self.post(large)).json()
+        second = await (await self.post(deepseek)).json()
+        self.assertEqual(
+            json.loads(second["choices"][0]["message"]["content"]),
+            {"model": "deepseek-v4-1-flash-1017", "thinking": "off"},
+        )
+        large["messages"] += [
+            first["choices"][0]["message"],
+            {"role": "user", "content": "REPORT_MODEL again"},
+        ]
+        continued = await (await self.post(large)).json()
+        self.assertEqual(
+            json.loads(continued["choices"][0]["message"]["content"]),
+            {"model": "mistral-large-4", "thinking": "high"},
+        )
+        deepseek["reasoning_effort"] = "none"
+        duplicate = await (await self.post(deepseek)).json()
+        self.assertEqual(duplicate["id"], second["id"])
+
+    async def test_model_or_effort_changes_require_new_conversation(self):
+        body = self.body()
+        await self.post(body)
+        for change in (
+            {"model": "deepseek-v4-1-flash-1017"},
+            {"reasoning_effort": "high"},
+        ):
+            self.assertEqual((await self.post({**body, **change})).status, 409)
+
+    async def test_deepseek_rejects_unsupported_effort_before_starting_runtime(self):
+        body = {**self.body(), "model": "deepseek-v4-1-flash-1017", "reasoning_effort": "high"}
+        self.assertEqual((await self.post(body)).status, 400)
+        self.assertFalse(self.manager.sessions)
+
+    async def test_profile_migration_is_explicit_and_preserves_authentication(self):
+        profile = self.root / "vibe-home/config.toml"
+        profile.write_text(LEGACY_PROFILE)
+        credentials = self.root / "vibe-home/.env"
+        credentials.write_text("fixture-only-not-a-secret")
+        with self.assertRaises(BridgeError):
+            initialize_state(self.root)
+        initialize_state(self.root, upgrade_profile=True)
+        validate_state(self.root)
+        self.assertEqual(credentials.read_text(), "fixture-only-not-a-secret")
+        self.assertEqual(
+            (self.root / "vibe-home/config.before-deepseek.toml").read_text(), LEGACY_PROFILE
+        )
+        profile.write_text(
+            profile.read_text().replace('enabled_tools = ["bridge_*"]', 'enabled_tools = ["*"]')
+        )
+        with self.assertRaises(BridgeError):
+            initialize_state(self.root, upgrade_profile=True)
+
+    async def test_profile_accepts_vibe_persisted_selection_but_not_unsafe_changes(self):
+        profile = self.root / "vibe-home/config.toml"
+        profile.write_text(
+            profile.read_text()
+            .replace(
+                'active_model = "mistral-large-4"', 'active_model = "deepseek-v4-1-flash-1017"'
+            )
+            .replace('thinking = "low"', 'thinking = "high"')
+            .replace('thinking = "off"\n', "")
+        )
+        validate_state(self.root)
+        profile.write_text(
+            profile.read_text().replace('provider = "mistral"', 'provider = "other"')
+        )
+        with self.assertRaises(BridgeError):
+            validate_state(self.root)
 
     async def test_changed_history_and_tools_are_not_silently_replayed(self):
         await self.post(self.body())

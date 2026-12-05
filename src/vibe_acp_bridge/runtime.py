@@ -6,8 +6,9 @@ import tomllib
 from pathlib import Path
 
 from .acp import BridgeError
+from .models import MODELS
 
-PROFILE = """# Managed by vibe-acp-bridge 0.1.0. Authentication is managed by official Vibe.
+LEGACY_PROFILE = """# Managed by vibe-acp-bridge 0.1.0. Authentication is managed by official Vibe.
 active_model = "mistral-large-4"
 enabled_tools = ["bridge_*"]
 disabled_skills = ["*"]
@@ -32,9 +33,22 @@ provider = "mistral"
 alias = "mistral-large-4"
 thinking = "low"
 """
+PROFILE = (
+    LEGACY_PROFILE
+    + """
+[[models]]
+name = "deepseek-v4-1-flash-1017"
+provider = "mistral"
+alias = "deepseek-v4-1-flash-1017"
+# This verified route does not expose an adjustable reasoning control.
+thinking = "off"
+thinking_levels = ["off"]
+max_context_length = 1048576
+"""
+)
 
 
-def initialize_state(root: Path):
+def initialize_state(root: Path, *, upgrade_profile: bool = False):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.chmod(0o700)
     home = root / "vibe-home"
@@ -43,6 +57,18 @@ def initialize_state(root: Path):
     if not profile.exists():
         profile.write_text(PROFILE)
         profile.chmod(0o600)
+    elif upgrade_profile:
+        # Explicit migration of the known original profile only. Never overwrite
+        # unrecognized settings or authentication files.
+        try:
+            validate_state(root)
+        except BridgeError:
+            validate_state(root, profile_text=LEGACY_PROFILE)
+            backup = home / "config.before-deepseek.toml"
+            with backup.open("x") as output:
+                output.write(profile.read_text())
+            backup.chmod(0o600)
+            profile.write_text(PROFILE)
     token = root / "bridge.token"
     if not token.exists():
         token.write_text(secrets.token_urlsafe(32) + "\n")
@@ -50,13 +76,20 @@ def initialize_state(root: Path):
     validate_state(root)
 
 
-def validate_state(root: Path):
+def validate_state(root: Path, *, profile_text: str = PROFILE):
     actual = tomllib.loads((root / "vibe-home" / "config.toml").read_text())
-    expected = tomllib.loads(PROFILE)
-    # Vibe rewrites TOML formatting and persists the selected thinking level.
+    expected = tomllib.loads(profile_text)
+    expected_models = {model["alias"]: model for model in expected["models"]}
+    # Vibe persists the last model/effort pick. Each new session explicitly
+    # selects and verifies its own model AND effort through ACP.
+    if actual.get("active_model") in expected_models:
+        actual["active_model"] = expected["active_model"]
     for model in actual.get("models", []):
-        if model.get("thinking") in {"low", "medium", "high"}:
-            model["thinking"] = "low"
+        alias = model.get("alias")
+        if alias in expected_models:
+            allowed = {"off" if effort == "none" else effort for effort in MODELS[alias].efforts}
+            if model.get("thinking") is None or model["thinking"] in allowed:
+                model["thinking"] = expected_models[alias]["thinking"]
     if actual != expected:
         raise BridgeError(
             "Runtime profile changed. Review it before replacing the managed profile.", 500

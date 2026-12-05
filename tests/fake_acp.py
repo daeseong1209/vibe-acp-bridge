@@ -62,7 +62,9 @@ def prompt(message):
             }
         )
         return
-    if "TOOL_ROUNDTRIP" in text:
+    if "REPORT_MODEL" in text:
+        update(json.dumps({option["id"]: option["currentValue"] for option in options}))
+    elif "TOOL_ROUNDTRIP" in text:
         with open(servers[0]["args"][-1]) as f:
             descriptor = json.load(f)
         call = urllib.request.Request(

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .models import MODELS
 from .runtime import initialize_state, validate_state
 from .server import create_app
 from .session import Manager, Session
@@ -22,11 +23,16 @@ def main():
     )
     parser.add_argument("--vibe-command", default="vibe-acp")
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--model", choices=MODELS, default="mistral-large-4")
+    parser.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"])
+    parser.add_argument("--upgrade-profile", action="store_true")
     args = parser.parse_args()
+    if args.upgrade_profile and args.command != "init":
+        parser.error("--upgrade-profile is only valid with init")
     os.umask(0o077)
     root = args.state_dir.expanduser().absolute()
     if args.command == "init":
-        initialize_state(root)
+        initialize_state(root, upgrade_profile=args.upgrade_profile)
         print(f"Created private bridge state: {root}")
         print(
             f"Authenticate with official Vibe using VIBE_HOME={root / 'vibe-home'} and vibe-acp --setup."
@@ -46,7 +52,7 @@ def main():
     if args.command == "doctor":
 
         async def doctor():
-            session = Session(manager, "mistral-large-4", [], "low")
+            session = Session(manager, args.model, [], args.reasoning_effort)
             try:
                 await session.start()
                 print(
@@ -55,6 +61,7 @@ def main():
                             "acp": 1,
                             "session": "created",
                             "model": session.model,
+                            "reasoning_effort": session.effort,
                             "inference_called": False,
                         }
                     )

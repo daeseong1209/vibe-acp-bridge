@@ -7,6 +7,7 @@ import json
 from aiohttp import web
 
 from .acp import BridgeError
+from .models import MODELS
 from .session import Manager
 
 MANAGER = web.AppKey("manager", Manager)
@@ -64,11 +65,14 @@ def create_app(manager: Manager, token: str) -> web.Application:
                 "object": "list",
                 "data": [
                     {
-                        "id": "mistral-large-4",
+                        "id": model.id,
                         "object": "model",
                         "owned_by": "mistral-vibe",
-                        "context_window": 1048576,
+                        "context_window": model.context_window,
+                        "input_modalities": ["text"],
+                        "reasoning_efforts": list(model.efforts),
                     }
+                    for model in MODELS.values()
                 ],
             }
         )
