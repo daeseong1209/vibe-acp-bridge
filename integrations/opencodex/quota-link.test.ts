@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { linkedQuotaKeys, parseLink, type LinkDependencies } from "./quota-link-core";
+import { linkedQuotaKeys, linkedQuotaReport, parseLink, type LinkDependencies } from "./quota-link-core";
 
 function fixture() {
   let link: unknown = { version: 1, targetBaseUrl: "http://127.0.0.1:8766/v1", targetKeyId: "11111111", sourceKeyId: "22222222" };
@@ -30,6 +30,26 @@ describe("display-only Vibe quota link", () => {
     const result = await linkedQuotaKeys("vibe-acp", new URLSearchParams(), f.deps);
     expect(result?.keys[0]?.quotaMode).toBe("probe");
     expect(f.reads()).toBe(0);
+  });
+  test("overview reports the selected bridge account without changing source data", async () => {
+    const f = fixture(); const before = JSON.stringify(f.quota);
+    const report = await linkedQuotaReport(true, f.deps);
+    expect(report).toMatchObject({ provider: "vibe-acp", quota: f.quota, updatedAt: 1234 });
+    expect(report).not.toHaveProperty("routingQuota");
+    expect(JSON.stringify(f.quota)).toBe(before);
+    expect(f.force()).toBe(true);
+  });
+  test("overview cannot attribute a linked key's quota to a different active bridge key", async () => {
+    const f = fixture(); f.rosters["vibe-acp"].activeId = "33333333";
+    expect(await linkedQuotaReport(false, f.deps)).toBeNull();
+    expect(f.reads()).toBe(0);
+  });
+  test("overview drops unavailable readings and selection changes during reads", async () => {
+    const f = fixture(); f.invalidate();
+    expect(await linkedQuotaReport(false, f.deps)).toBeNull();
+    const g = fixture(); const read = g.deps.readSource;
+    g.deps.readSource = async force => { g.rosters["vibe-acp"].activeId = "33333333"; return read(force); };
+    expect(await linkedQuotaReport(false, g.deps)).toBeNull();
   });
   test("mirrors the exact source quota while preserving bridge key identity", async () => {
     const f = fixture();

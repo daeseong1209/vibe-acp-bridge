@@ -22,6 +22,9 @@ class QuotaInstallerTests(unittest.TestCase):
         self.route.parent.mkdir(parents=True)
         self.original = ("// fixture\n" + installer.ANCHOR).encode()
         self.route.write_bytes(self.original)
+        self.overview = self.package / installer.OVERVIEW_ROUTE
+        self.overview_original = (installer.OVERVIEW_ANCHOR + installer.OVERVIEW_REPORTS).encode()
+        self.overview.write_bytes(self.overview_original)
         self.manifest = self.package / "package.json"
         self.manifest.write_text(
             json.dumps({"name": "@bitkyc08/opencodex", "version": installer.VERSION})
@@ -29,6 +32,11 @@ class QuotaInstallerTests(unittest.TestCase):
         patcher = patch.object(installer, "ORIGINAL_SHA256", installer.digest(self.original))
         patcher.start()
         self.addCleanup(patcher.stop)
+        overview_patch = patch.object(
+            installer, "OVERVIEW_SHA256", installer.digest(self.overview_original)
+        )
+        overview_patch.start()
+        self.addCleanup(overview_patch.stop)
 
     def test_install_repeat_and_remove_restore_identical_source(self):
         installer.install(self.package)
@@ -39,6 +47,7 @@ class QuotaInstallerTests(unittest.TestCase):
         self.assertEqual((self.package / installer.BACKUP).read_bytes(), self.original)
         installer.install(self.package, remove=True)
         self.assertEqual(self.route.read_bytes(), self.original)
+        self.assertEqual(self.overview.read_bytes(), self.overview_original)
         self.assertFalse((self.package / installer.BACKUP).exists())
         for name in installer.MODULES.values():
             self.assertFalse((self.route.parent / name).exists())
@@ -68,6 +77,13 @@ class QuotaInstallerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 installer.install(self.package, remove=remove)
             self.assertEqual(self.route.read_bytes(), changed)
+
+    def test_overview_mismatch_prevents_partial_install(self):
+        self.overview.write_bytes(b"changed upstream overview")
+        with self.assertRaises(ValueError):
+            installer.install(self.package)
+        self.assertEqual(self.route.read_bytes(), self.original)
+        self.assertFalse((self.package / installer.BACKUP).exists())
 
     def test_changed_module_and_symlink_are_refused(self):
         module = self.route.parent / next(iter(installer.MODULES.values()))

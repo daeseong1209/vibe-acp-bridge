@@ -92,3 +92,22 @@ export async function linkedQuotaKeys(name: string, query: URLSearchParams, deps
     }),
   };
 }
+
+/** Dashboard overview projection only; never written into provider/routing caches. */
+export async function linkedQuotaReport(force: boolean, deps: LinkDependencies) {
+  const initial = snapshot(deps);
+  if (!initial || initial.roster.activeId !== initial.link.targetKeyId) return null;
+  const query = new URLSearchParams({ quota: "1", ...(force ? { refresh: "1" } : {}) });
+  const result = await linkedQuotaKeys("vibe-acp", query, deps);
+  const current = snapshot(deps);
+  if (!current || JSON.stringify(current.link) !== JSON.stringify(initial.link)
+    || current.roster.activeId !== current.link.targetKeyId) return null;
+  const row = result?.keys.find(key => key.id === current.link.targetKeyId);
+  if (!row || !("quota" in row) || !row.quota || ("quotaUnavailable" in row && row.quotaUnavailable)) return null;
+  const quota = row.quota as Record<string, unknown>;
+  if (typeof quota.updatedAt !== "number" || !Number.isFinite(quota.updatedAt)) return null;
+  return {
+    provider: "vibe-acp", label: "Vibe ACP", source: "Mistral account (linked)",
+    quota, updatedAt: quota.updatedAt,
+  };
+}

@@ -5,7 +5,7 @@ import { getConfigDir } from "../../config/paths";
 import { listProviderApiKeys } from "../../providers/api-keys";
 import { fetchProviderApiKeyQuotas } from "../../providers/quota";
 import type { OcxConfig } from "../../types";
-import { linkedQuotaKeys } from "./vibe-acp-quota-link-core";
+import { linkedQuotaKeys, linkedQuotaReport } from "./vibe-acp-quota-link-core";
 
 function readLink(): unknown {
   try {
@@ -17,11 +17,19 @@ function readLink(): unknown {
   } catch { return null; }
 }
 
-export async function linkedVibeQuota(config: OcxConfig, name: string, query: URLSearchParams) {
-  return linkedQuotaKeys(name, query, {
+function dependencies(config: OcxConfig) {
+  return {
     providers: config.providers,
     readLink,
-    listKeys: provider => listProviderApiKeys(config, provider),
-    readSource: force => fetchProviderApiKeyQuotas(config, "mistral", force),
-  });
+    listKeys: (provider: string) => listProviderApiKeys(config, provider),
+    readSource: (force: boolean) => fetchProviderApiKeyQuotas(config, "mistral", force),
+  };
+}
+
+export async function linkedVibeQuota(config: OcxConfig, name: string, query: URLSearchParams) {
+  return linkedQuotaKeys(name, query, dependencies(config));
+}
+
+export async function linkedVibeQuotaReport(config: OcxConfig, force: boolean) {
+  return linkedQuotaReport(force, dependencies(config));
 }
