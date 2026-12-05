@@ -27,6 +27,9 @@ MODELS = {
     for model in (
         Model("mistral-large-4", ("low", "medium", "high"), "low"),
         Model("deepseek-v4-1-flash-1017", ("none",), "none"),
+        Model("zai-glm-5-3", ("low", "high", "max"), "low"),
+        Model("zai-glm-5-3-flash", ("low", "high", "max"), "low"),
+        Model("zai-glm-5-3-flash-vibe-free", ("low", "high", "max"), "low", 262144),
     )
 }
 

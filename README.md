@@ -16,8 +16,9 @@ The bridge does not call Mistral's inference API or imitate Vibe request metadat
 
 - Official `vibe-acp` **3.2.1**, ACP v1; other versions fail the startup check.
 - Python 3.12/3.13; dependencies recorded in `uv.lock`.
-- Mistral Large 4 and DeepSeek V4.1 Flash 1017; text input and sequential function calls.
-- Manual live tests on 2026-12-05, for both models through OpenCodex: the host received a function call, returned a fixed probe result, and Vibe included that result in its answer. The account's Vibe usage increased; its API usage did not. DeepSeek's two-step probe used approximately $0.0031 of Vibe allowance. These are observations for that account and date, not billing guarantees. The listed context windows come from model metadata; these bridge tests were small requests, not 1M-token load tests.
+- Mistral Large 4, DeepSeek V4.1 Flash 1017, GLM 5.3, and GLM 5.3 Flash (standard and `vibe-free` routes); text input and sequential function calls.
+- Manual live tests on 2026-12-05 through OpenCodex: the host received a function call, returned a fixed probe result, and Vibe included that result in its answer. Mistral Large 4, DeepSeek, and all three GLM routes passed. The account's Vibe usage increased; its API usage did not. DeepSeek's two-step probe used approximately $0.0031 of Vibe allowance; the three GLM probes together used approximately $0.0167. These are observations for that account and date, not billing guarantees. The listed context windows come from model metadata; these bridge tests were small requests, not 1M-token load tests.
+- GLM ACP option acknowledgement passed for `low`, `high`, and `max` on all three routes. Paid tool-roundtrip tests covered GLM 5.3 at `low`, Flash at `max`, and Flash `vibe-free` at `high`. Vibe usage also increased during the `vibe-free` probe; do not infer zero cost from the route's name.
 
 ## Install and authenticate
 
@@ -38,11 +39,12 @@ uv run vibe-acp-bridge serve --vibe-command /absolute/path/to/vibe-acp
 
 `doctor` negotiates ACP, creates a session, and verifies the requested model and thinking level. It does not send an inference prompt.
 
-To check DeepSeek, add `--model deepseek-v4-1-flash-1017` to `doctor`.
-When upgrading an existing single-model installation, stop the bridge, run
+To check another model, add e.g. `--model zai-glm-5-3 --reasoning-effort max` to `doctor`.
+When upgrading an existing single-model or pre-GLM installation, stop the bridge, run
 `uv run vibe-acp-bridge init --upgrade-profile`, then start it again. This accepts
-only the recognized original managed profile, backs it up as
-`vibe-home/config.before-deepseek.toml`, and preserves Vibe authentication.
+only recognized managed profiles, backs up the prior profile as
+`vibe-home/config.before-deepseek.toml` or `vibe-home/config.before-glm.toml`, and
+preserves Vibe authentication. An existing backup is never overwritten.
 Start a new Codex conversation after restarting.
 
 The server listens only on `127.0.0.1:8766`. Every endpoint requires the random bearer token generated at `~/.local/state/vibe-acp-bridge/bridge.token`. This is a **local bridge token**, not a Mistral API key. Keep the state directory outside the repository.
@@ -69,6 +71,17 @@ Enable the desired routes in OpenCodex's model list:
 | --- | --- | --- |
 | `vibe-acp/mistral-large-4` | `low` (default), `medium`, `high` | 1,048,576 |
 | `vibe-acp/deepseek-v4-1-flash-1017` | Omit or `none`; ACP `off` | 1,048,576 |
+| `vibe-acp/zai-glm-5-3` | `low` (default), `high`, `max` | 1,048,576 |
+| `vibe-acp/zai-glm-5-3-flash` | `low` (default), `high`, `max` | 1,048,576 |
+| `vibe-acp/zai-glm-5-3-flash-vibe-free` | `low` (default), `high`, `max` | 262,144 |
+
+The GLM routes preserve the catalog's exact IDs and context windows; the
+`vibe-free` route is separate from the standard Flash route. Its name alone is
+not a billing guarantee. GLM `medium` is rejected rather than silently mapped.
+For these models, set `modelReasoningEfforts` to `["low", "high", "max"]`,
+`modelDefaultReasoningEfforts` to `"low"`, and `modelSuppressSyntheticMax` to
+`true`. Set capabilities `supportsThinkingToggle: false` and
+`supportsReasoningEffort: true`. `max` is a native upstream level here.
 
 The DeepSeek route currently exposes no adjustable reasoning control. Configure
 its `modelReasoningEfforts` as `["none"]` and its capabilities as
@@ -81,6 +94,9 @@ Declare text input explicitly for these bridge routes:
 ```sh
 opencodex models set vibe-acp/mistral-large-4 --modalities text --reasoning-efforts low,medium,high
 opencodex models set vibe-acp/deepseek-v4-1-flash-1017 --modalities text --reasoning-efforts ''
+opencodex models set vibe-acp/zai-glm-5-3 --modalities text --reasoning-efforts low,high,max --default-reasoning-effort low
+opencodex models set vibe-acp/zai-glm-5-3-flash --modalities text --reasoning-efforts low,high,max --default-reasoning-effort low
+opencodex models set vibe-acp/zai-glm-5-3-flash-vibe-free --modalities text --reasoning-efforts low,high,max --default-reasoning-effort low
 ```
 
 OpenCodex may still advertise image attachments through its separate vision

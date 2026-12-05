@@ -8,7 +8,12 @@ from pathlib import Path
 from aiohttp.test_utils import TestClient, TestServer
 
 from vibe_acp_bridge.acp import BridgeError
-from vibe_acp_bridge.runtime import LEGACY_PROFILE, initialize_state, validate_state
+from vibe_acp_bridge.runtime import (
+    LEGACY_PROFILE,
+    PRE_GLM_PROFILE,
+    initialize_state,
+    validate_state,
+)
 from vibe_acp_bridge.server import create_app
 from vibe_acp_bridge.session import Manager
 
@@ -96,6 +101,61 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         body = {**self.body(), "model": "deepseek-v4-1-flash-1017", "reasoning_effort": "high"}
         self.assertEqual((await self.post(body)).status, 400)
         self.assertFalse(self.manager.sessions)
+
+    async def test_glm_routes_preserve_model_effort_and_context(self):
+        response = await self.client.get("/v1/models", headers=self.headers)
+        catalog = {model["id"]: model for model in (await response.json())["data"]}
+        for model, effort, expected, context in (
+            ("zai-glm-5-3", "max", "max", 1048576),
+            ("zai-glm-5-3-flash", "high", "high", 1048576),
+            ("zai-glm-5-3-flash-vibe-free", None, "low", 262144),
+        ):
+            with self.subTest(model=model):
+                body = {
+                    **self.body("REPORT_MODEL"),
+                    "model": model,
+                    "prompt_cache_key": model,
+                    "reasoning_effort": effort,
+                }
+                result = await (await self.post(body)).json()
+                self.assertEqual(
+                    json.loads(result["choices"][0]["message"]["content"]),
+                    {"model": model, "thinking": expected},
+                )
+                self.assertEqual(catalog[model]["context_window"], context)
+                self.assertEqual(
+                    (await self.post({**body, "reasoning_effort": "medium"})).status, 400
+                )
+        self.assertEqual(len(self.manager.sessions), 3)
+
+    async def test_pre_glm_profile_upgrade_retains_prior_backup_and_is_idempotent(self):
+        home = self.root / "vibe-home"
+        original = PRE_GLM_PROFILE.replace('thinking = "low"', 'thinking = "high"')
+        (home / "config.toml").write_text(original)
+        (home / "config.before-deepseek.toml").write_text(LEGACY_PROFILE)
+        initialize_state(self.root, upgrade_profile=True)
+        validate_state(self.root)
+        initialize_state(self.root, upgrade_profile=True)
+        self.assertEqual((home / "config.before-glm.toml").read_text(), original)
+        self.assertEqual((home / "config.before-deepseek.toml").read_text(), LEGACY_PROFILE)
+
+    async def test_glm_persisted_max_is_valid_but_changed_limits_are_not(self):
+        profile = self.root / "vibe-home/config.toml"
+        profile.write_text(
+            profile.read_text()
+            .replace('active_model = "mistral-large-4"', 'active_model = "zai-glm-5-3"')
+            .replace(
+                'alias = "zai-glm-5-3"\nthinking = "low"', 'alias = "zai-glm-5-3"\nthinking = "max"'
+            )
+        )
+        validate_state(self.root)
+        profile.write_text(
+            profile.read_text().replace(
+                "max_context_length = 262144", "max_context_length = 1048576"
+            )
+        )
+        with self.assertRaises(BridgeError):
+            validate_state(self.root)
 
     async def test_profile_migration_is_explicit_and_preserves_authentication(self):
         profile = self.root / "vibe-home/config.toml"

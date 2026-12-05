@@ -24,7 +24,10 @@ def main():
     parser.add_argument("--vibe-command", default="vibe-acp")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--model", choices=MODELS, default="mistral-large-4")
-    parser.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"])
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=sorted({effort for model in MODELS.values() for effort in model.efforts}),
+    )
     parser.add_argument("--upgrade-profile", action="store_true")
     args = parser.parse_args()
     if args.upgrade_profile and args.command != "init":

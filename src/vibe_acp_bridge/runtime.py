@@ -33,7 +33,7 @@ provider = "mistral"
 alias = "mistral-large-4"
 thinking = "low"
 """
-PROFILE = (
+PRE_GLM_PROFILE = (
     LEGACY_PROFILE
     + """
 [[models]]
@@ -45,6 +45,24 @@ thinking = "off"
 thinking_levels = ["off"]
 max_context_length = 1048576
 """
+)
+PROFILE = PRE_GLM_PROFILE + "".join(
+    f'''
+[[models]]
+name = "{model.id}"
+provider = "mistral"
+alias = "{model.id}"
+thinking = "low"
+thinking_levels = ["low", "high", "max"]
+max_context_length = {model.context_window}
+'''
+    for model in MODELS.values()
+    if model.id.startswith("zai-glm-")
+)
+
+PREVIOUS_PROFILES = (
+    (PRE_GLM_PROFILE, "config.before-glm.toml"),
+    (LEGACY_PROFILE, "config.before-deepseek.toml"),
 )
 
 
@@ -58,13 +76,20 @@ def initialize_state(root: Path, *, upgrade_profile: bool = False):
         profile.write_text(PROFILE)
         profile.chmod(0o600)
     elif upgrade_profile:
-        # Explicit migration of the known original profile only. Never overwrite
+        # Explicit migration of recognized managed profiles only. Never overwrite
         # unrecognized settings or authentication files.
         try:
             validate_state(root)
-        except BridgeError:
-            validate_state(root, profile_text=LEGACY_PROFILE)
-            backup = home / "config.before-deepseek.toml"
+        except BridgeError as current_error:
+            for previous, backup_name in PREVIOUS_PROFILES:
+                try:
+                    validate_state(root, profile_text=previous)
+                except BridgeError:
+                    continue
+                backup = home / backup_name
+                break
+            else:
+                raise current_error
             with backup.open("x") as output:
                 output.write(profile.read_text())
             backup.chmod(0o600)
