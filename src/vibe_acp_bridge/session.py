@@ -385,17 +385,31 @@ class Session:
                     raise BridgeError("Previous Vibe prompt is still active.", 409)
                 self.text_size = 0
                 tool_map = "\n".join(
-                    f"- bridge_host_{index} is the callable MCP tool for host function {tool['name']}."
+                    f"- mcp_bridge.host_{index} calls host function {tool['name']} "
+                    f"(MCP server bridge, tool host_{index})."
                     for index, tool in enumerate(self.tools)
                 )
                 prompt = (
                     "You are answering for a host coding client. Follow the conversation below. "
                     "Use only the supplied bridge host tools when tools are needed; the host executes them. "
                     "Tool descriptions identify the original host function names. "
-                    "Names in the host transcript are NOT callable Vibe native tools. "
-                    "Always invoke the mapped bridge MCP tool instead. For an exec/code-mode host "
-                    "function, put JavaScript in its input argument; nested helpers run on the host. "
-                    "Native Vibe shell/file tools are unavailable here. "
+                    "Invoke the mapped mcp_bridge.host_N tool from Vibe's program environment. "
+                    "The bridge_host_N spelling is a Vibe configuration name, not a callable "
+                    "program function. Host function names in the transcript are also not "
+                    "Vibe native tools. There are two separate JavaScript environments: "
+                    "Vibe's program has mcp_bridge; the host's exec input has tools, ALL_TOOLS, "
+                    "text and other helpers described by the host. For an exec/code-mode host "
+                    "function, send JavaScript as a STRING in the mapped MCP tool's input "
+                    "argument. Discover and call host helpers INSIDE that string, never in "
+                    "Vibe's program. Their absence from Vibe's globals does not mean they are "
+                    "missing on the host. For example, if exec maps to mcp_bridge.host_0, "
+                    'call await mcp_bridge.host_0({"input":"text(ALL_TOOLS.filter(t => '
+                    '/exec_command$/.test(t.name)));"}); to discover the host shell helper. '
+                    "Use the actual mapping and input schema below. Vibe's file_system, "
+                    "process and other native shell/file tools are disabled even if their "
+                    "names appear in the program environment. Do not use them as a fallback "
+                    "or request broader Vibe permissions; workspace access goes through "
+                    "the supplied host tools under the host's permissions. "
                     "A separate [Host conversation updates] tool-result block carries new host "
                     "messages with explicit roles; preserve their order and follow their instructions. "
                     "Return the answer to the user, without discussing this transport.\n\n"

@@ -22,6 +22,19 @@ The bridge does not call Mistral's inference API or imitate Vibe request metadat
 - Follow-up tests on 2026-12-05 used actual Codex 0.174.0 through OpenCodex 2.100.14. DeepSeek (`none`) and GLM 5.3 (`low`) each completed three separate host shell calls and returned the required final marker. Neither session recorded denied native permissions or history mismatches. A separate GLM test confirmed that a tool result accompanied by a new developer message reaches the official runtime and affects the final answer. These bounded tests cover the repaired tool handoff, not arbitrary long-running conversations or context compaction.
 
 - On 2026-12-06, the manual long-turn probe completed 24 sequential fixture calls with 620 seconds of total host-result delay: DeepSeek finished in 715.4 seconds and GLM 5.3 in 669.3 seconds, both with the exact final marker. Each individual tool wait was about 26 seconds. This verifies a progressing turn beyond ten minutes, not support for an individual tool blocking over the upstream 60-second limit. The local regression suite has 60 Python tests; CI passes on Python 3.12 and 3.13, plus 13 quota-link tests.
+- On 2026-12-07, corrected the program tool mapping from the configuration spelling `bridge_host_N` to the callable `mcp_bridge.host_N`, and explained that Codex's `tools`, `ALL_TOOLS` and `text` belong inside the host `exec` input string. A reported task had instead tried disabled Vibe native tools and received `tool_denied`. Fresh actual-Codex DeepSeek and GLM tests each completed `pwd`, read a random fixture through host tools, and returned its value. One GLM run passed both commands but failed the exact final-text check; a fresh run with explicit plain-text output instructions passed all checks. These are bounded routing checks, not a guarantee that every future model tool choice will be correct.
+
+To repeat the opt-in paid host-tool check against your configured OpenCodex provider:
+
+```sh
+uv run python scripts/verify_codex_tools.py --model deepseek-v4-1-flash-1017
+uv run python scripts/verify_codex_tools.py --model zai-glm-5-3
+```
+
+The check creates an ephemeral Codex task in a temporary directory, requires two
+successful host commands and the fixture's actual value, and fails on tool denial
+or an incorrect final answer. It does not change Vibe permissions or replay an
+existing task. Completed bridge sessions remain subject to normal idle cleanup.
 
 ## Install and authenticate
 

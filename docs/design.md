@@ -11,7 +11,7 @@ Vibe is an agent, not a stateless model API. A thin HTTP wrapper cannot promise 
 5. The HTTP response returns the corresponding OpenAI function call. Codex executes it according to its own permissions.
 6. The next request provides the matching result, unblocking the same Vibe prompt.
 
-The fixed profile enables only `bridge_*` MCP tools. The runtime's native filesystem/shell tools cannot be selected through that profile. Unknown ACP client requests and permission requests are denied. The native Vibe system prompt remains present; this is not a byte-for-byte reproduction of a direct model API prompt.
+The fixed profile permits execution only through `bridge_*` MCP tools. Native filesystem/shell names can remain visible in the runtime's program namespace, but their execution is denied by the profile. Unknown ACP client requests and permission requests are denied. The native Vibe system prompt remains present; this is not a byte-for-byte reproduction of a direct model API prompt.
 
 ## Sessions and failures
 
@@ -91,6 +91,17 @@ user messages are preserved as a separate MCP text block labeled
 Additional assistant messages or mismatched/duplicate tool results are rejected.
 Explicit MCP-to-host tool mappings distinguish actual relay tool names from the
 host's nested helper names; native Vibe execution remains disabled.
+
+In the pinned runtime, `bridge_host_N` is the configuration/permission name;
+the program-callable route is `mcp_bridge.host_N`. The prompt uses that route
+and distinguishes Vibe's program environment from the host's code-mode
+environment. A host `exec` call carries JavaScript as an `input` string;
+`tools`, `ALL_TOOLS`, `text` and nested host helpers belong in that string,
+not in Vibe's program globals. Missing host globals in Vibe do not justify
+falling back to its disabled `file_system` or `process` tools. The opt-in
+`scripts/verify_codex_tools.py` exercises actual Codex discovery, two separate
+host commands and the resulting final answer without teaching the test prompt
+how to use the bridge.
 
 ### Tool-handoff regression checks (2026-12-05)
 
