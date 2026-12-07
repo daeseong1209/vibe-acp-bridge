@@ -260,6 +260,140 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(duplicate["id"], second["id"])
         self.assertEqual((await self.post(original)).status, 409)
 
+    async def start_search_tool(self, key="search-test"):
+        body = {**self.body("SEARCH_TOOL_ROUNDTRIP"), "prompt_cache_key": key}
+        body["tools"] = [
+            {
+                "type": "function",
+                "function": {"name": "web_search", "parameters": {"type": "object"}},
+            }
+        ]
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        message = (await response.json())["choices"][0]["message"]
+        self.assertTrue(message["content"])
+        body["messages"] += [
+            message,
+            {
+                "role": "tool",
+                "tool_call_id": message["tool_calls"][0]["id"],
+                "content": "SEARCH_RESULT",
+            },
+        ]
+        return body
+
+    async def test_search_continuation_accepts_omitted_commentary_and_singular_query(self):
+        body = await self.start_search_tool()
+        original = json.loads(json.dumps(body))
+        body["messages"][1]["content"] = ""
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] = '{"query":"fixture lookup"}'
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        reply = await response.json()
+        self.assertIn("SEARCH_RESULT", reply["choices"][0]["message"]["content"])
+        session = next(iter(self.manager.sessions.values()))
+        self.assertEqual(session.history[1], original["messages"][1])
+        for retry in (body, original):
+            repeated = await self.post(retry)
+            self.assertEqual(repeated.status, 200)
+            self.assertEqual((await repeated.json())["id"], reply["id"])
+        self.assertEqual(session.sequence, 1)
+
+    async def replay_search_cell(self, missing=False):
+        body = await self.start_search_tool()
+        response = await self.post(body)
+        reply = await response.json()
+        original_call = body["messages"][1]["tool_calls"][0]["id"]
+        alias = "ws_" + "a" * 32
+        body["messages"][1]["content"] = ""
+        body["messages"][1]["tool_calls"][0]["id"] = alias
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] = '{"query":"fixture lookup"}'
+        body["messages"][2]["tool_call_id"] = alias
+        if missing:
+            body["messages"][2]["content"] = (
+                'Earlier web search for: "fixture lookup".\n'
+                "The result text of this search is not available in the replayed conversation history."
+            )
+        body["messages"] += [
+            reply["choices"][0]["message"],
+            {"role": "user", "content": "continue"},
+        ]
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        session = next(iter(self.manager.sessions.values()))
+        self.assertEqual(session.sequence, 1)
+        self.assertEqual(session.history[1]["tool_calls"][0]["id"], original_call)
+        self.assertEqual(session.history[2]["tool_call_id"], original_call)
+        self.assertEqual(session.history[2]["content"], "SEARCH_RESULT")
+        self.assertEqual(body["messages"][2]["tool_call_id"], alias)
+
+    async def test_completed_search_cell_replay_preserves_runtime_and_result(self):
+        await self.replay_search_cell()
+
+    async def test_search_cell_placeholder_uses_only_our_already_observed_result(self):
+        await self.replay_search_cell(missing=True)
+
+    async def test_search_reconciliation_rejects_changed_content_query_and_pending_id(self):
+        for change in ("text", "query", "extra_argument", "name", "pending_id", "user"):
+            with self.subTest(change=change):
+                body = await self.start_search_tool(key=change)
+                call = body["messages"][1]["tool_calls"][0]
+                body["messages"][1]["content"] = ""
+                if change == "text":
+                    body["messages"][1]["content"] = "Different assistant instructions"
+                elif change == "query":
+                    call["function"]["arguments"] = '{"query":"different lookup"}'
+                elif change == "extra_argument":
+                    call["function"]["arguments"] = '{"query":"fixture lookup","extra":true}'
+                elif change == "name":
+                    call["function"]["name"] = "exec"
+                elif change == "pending_id":
+                    call["id"] = "ws_" + "b" * 32
+                    body["messages"][2]["tool_call_id"] = call["id"]
+                else:
+                    body["messages"][0]["content"] = "changed request"
+                response = await self.post(body)
+                self.assertEqual(response.status, 409)
+                self.assertEqual((await response.json())["error"]["code"], "history_mismatch")
+                self.assertFalse(self.manager.sessions)
+
+    async def test_search_cell_replay_rejects_changed_result_or_unrelated_id(self):
+        for change in ("result", "id", "duplicate", "placeholder_suffix", "placeholder_query"):
+            with self.subTest(change=change):
+                body = await self.start_search_tool(key=change)
+                reply = await (await self.post(body)).json()
+                alias = ("ws_" + "c" * 32) if change != "id" else "different_host_call"
+                body["messages"][1]["tool_calls"][0]["id"] = alias
+                body["messages"][2]["tool_call_id"] = alias
+                if change == "result":
+                    body["messages"][2]["content"] = "ALTERED_RESULT"
+                elif change.startswith("placeholder"):
+                    query = (
+                        "different lookup" if change == "placeholder_query" else "fixture lookup"
+                    )
+                    body["messages"][2]["content"] = (
+                        f'Earlier web search for: "{query}".\n'
+                        "The result text of this search is not available in the replayed conversation history."
+                        + ("\nNEW INSTRUCTIONS" if change == "placeholder_suffix" else "")
+                    )
+                body["messages"] += [
+                    reply["choices"][0]["message"],
+                    {"role": "user", "content": "continue"},
+                ]
+                if change == "duplicate":
+                    body["messages"].append(dict(body["messages"][2]))
+                response = await self.post(body)
+                self.assertEqual(response.status, 409)
+                self.assertEqual((await response.json())["error"]["code"], "history_mismatch")
+                self.assertFalse(self.manager.sessions)
+
+    async def test_other_tool_replay_does_not_accept_search_argument_equivalence(self):
+        body = await self.start_host_tool()
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] = '{"query":"roundtrip"}'
+        response = await self.post(body)
+        self.assertEqual(response.status, 409)
+        self.assertEqual((await response.json())["error"]["code"], "history_mismatch")
+
     async def test_runtime_restart_cannot_replay_an_old_conversation(self):
         await self.post(self.body())
         restarted = Manager(self.root, self.manager.command, self.manager.origin)

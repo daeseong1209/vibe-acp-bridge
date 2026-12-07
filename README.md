@@ -36,6 +36,32 @@ successful host commands and the fixture's actual value, and fails on tool denia
 or an incorrect final answer. It does not change Vibe permissions or replay an
 existing task. Completed bridge sessions remain subject to normal idle cleanup.
 
+Hosted search compatibility was checked on 2026-12-08. OpenCodex's sidecar can
+omit pre-search commentary, change a single-element `queries` array to `query`,
+and replay a completed search under a hosted `ws_*` cell ID. The bridge now
+reconciles these representations against the same live session's retained
+history. An exact OpenCodex missing-result placeholder may reuse the result
+already observed in that session. Changed queries, arbitrary result text,
+pending-call ID changes and ordinary host-tool changes still fail closed.
+This is not restoration after a bridge restart or context compaction. The local
+suite has 66 tests. Fresh GLM and DeepSeek checks both completed a hosted search
+and a follow-up answer without a second search; GLM also passed the reported
+Japanese manga query. To repeat the opt-in paid check:
+
+```sh
+uv run python scripts/verify_codex_search.py --model zai-glm-5-3 --check-files
+```
+
+`--check-files` adds a third turn that reads a disposable Markdown fixture through
+Codex. The probe uses a fresh ephemeral app server; it does not restart the shared
+bridge or replay another task.
+
+**Restarting the bridge ends idle conversations as well as active ones.** An idle
+session is waiting for the user's next message, not safe to discard. After a
+restart, start a new conversation and supply the necessary task summary; resuming
+the old transcript cannot recover its lost Vibe process. Plan shared-service
+restarts around existing sessions, or use an isolated instance for development.
+
 ## Install and authenticate
 
 Install `uv`, clone this repository, then:

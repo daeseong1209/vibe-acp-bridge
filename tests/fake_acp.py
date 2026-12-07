@@ -115,11 +115,21 @@ def prompt(message):
             return
         update("fixture answer")
     elif "TOOL_ROUNDTRIP" in text or "MULTI_TOOLS" in text:
+        searching = "SEARCH_TOOL_ROUNDTRIP" in text
+        if searching:
+            update("Searching the web.\n")
         with open(servers[0]["args"][-1]) as f:
             descriptor = json.load(f)
         call = urllib.request.Request(
             descriptor["url"],
-            data=json.dumps({"name": "host_0", "arguments": {"value": "roundtrip"}}).encode(),
+            data=json.dumps(
+                {
+                    "name": "host_0",
+                    "arguments": {"queries": ["fixture lookup"]}
+                    if searching
+                    else {"value": "roundtrip"},
+                }
+            ).encode(),
             headers={
                 "Authorization": "Bearer " + descriptor["token"],
                 "Content-Type": "application/json",

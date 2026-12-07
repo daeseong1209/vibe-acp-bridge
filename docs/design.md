@@ -92,6 +92,24 @@ Additional assistant messages or mismatched/duplicate tool results are rejected.
 Explicit MCP-to-host tool mappings distinguish actual relay tool names from the
 host's nested helper names; native Vibe execution remains disabled.
 
+Hosted search has a narrow wire compatibility layer. It reconciles only search
+calls already present at the same position in this live session's history:
+omitted commentary, equivalent `query` / one-element `queries`, and a completed
+call/result pair replayed under one unique `ws_*` cell ID. A new ID cannot settle
+a pending call. Query values/order and result text remain exact; the only
+missing-result exception is OpenCodex's exact source-free placeholder for those
+same queries, in which case the original result retained here is used. No new
+result is fabricated and no search is dispatched again. Changed or appended
+placeholder text, duplicate aliases, unrelated tool calls and altered user
+messages still fail. Canonicalization precedes retry-cache lookup so equivalent
+retries do not consume a tool result twice. A cache miss still requires the full
+retained prefix and the existing pending-result validation.
+
+Mismatch diagnostics record query-equivalence flags, ID categories and adjacent
+message shapes/hashes, never queries, search results or instructions. The live
+search probe exercises the actual Codex/OpenCodex sidecar and another turn in the
+same ephemeral task; optional Markdown reading checks a host tool after search.
+
 In the pinned runtime, `bridge_host_N` is the configuration/permission name;
 the program-callable route is `mcp_bridge.host_N`. The prompt uses that route
 and distinguishes Vibe's program environment from the host's code-mode
@@ -145,7 +163,7 @@ GLM's `low`, `high`, and `max` pass through unchanged. Standard GLM routes
 advertise 1,048,576 tokens; the separate Flash `vibe-free` route advertises
 262,144. No alias substitution joins those routes.
 
-There is no transparent process restart, transcript reconstruction, or resume from disk. A failure or restart must not turn an already-executed tool into a second execution. Unknown bridge call IDs receive HTTP 409. A private atomic ledger retains only conversation-ID hashes and refuses reuse after a restart; it stores no prompts or credentials. A duplicate current request can reuse its cached response, but a completed function call is not re-emitted.
+There is no transparent process restart, transcript reconstruction, or resume from disk. A failure or restart must not turn an already-executed tool into a second execution. Unknown bridge call IDs receive HTTP 409. A private atomic ledger retains only conversation-ID hashes and refuses reuse after a restart; it stores no prompts or credentials. A duplicate current request can reuse its cached response, but a completed function call is not re-emitted. Idle sessions are live conversations too: restarting a service with only idle sessions still breaks their next user turn. Use an isolated instance for intermediate validation and drain or explicitly coordinate all shared-session interruptions before deployment.
 
 ## Upgrade procedure
 

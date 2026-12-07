@@ -15,6 +15,7 @@ from pathlib import Path
 from .acp import ACP, BridgeError
 from .models import get_model
 from .runtime import runtime_environment
+from .search_history import reconcile_search_history, search_queries
 
 
 def compact(value) -> str:
@@ -558,6 +559,34 @@ class Manager:
             ),
             0,
         )
+        old = session.history[index]
+        new = messages[index] if index < len(messages) else {}
+        old_calls, new_calls = old.get("tool_calls", []), new.get("tool_calls", [])
+        search_details = {}
+        if len(old_calls) == len(new_calls) == 1 and search_queries(old_calls[0]) is not None:
+            old_id, new_id = old_calls[0]["id"], new_calls[0]["id"]
+            old_result = session.history[index + 1] if index + 1 < len(session.history) else None
+            new_result = messages[index + 1] if index + 1 < len(messages) else None
+            search_details = {
+                "search_queries_equal": search_queries(old_calls[0])
+                == search_queries(new_calls[0]),
+                "search_ids_equal": old_id == new_id,
+                "received_search_id_kind": next(
+                    (
+                        prefix
+                        for prefix in ("ws_ocxt1_", "ws_", "call_vab_")
+                        if isinstance(new_id, str) and new_id.startswith(prefix)
+                    ),
+                    "other",
+                ),
+                "search_result_body_equal": bool(
+                    old_result
+                    and new_result
+                    and old_result.get("content") == new_result.get("content")
+                ),
+                "expected_next": shape(old_result),
+                "received_next": shape(new_result),
+            }
         self.diagnostics.append(
             {
                 "code": "history_mismatch",
@@ -566,6 +595,7 @@ class Manager:
                 "index": index,
                 "expected": shape(session.history[index]),
                 "received": shape(messages[index]) if index < len(messages) else None,
+                **search_details,
             }
         )
 
@@ -655,6 +685,11 @@ class Manager:
         messages = normalize_messages(body.get("messages"))
         tools = normalize_tools(body.get("tools"))
         effort = spec.resolve_effort(body.get("reasoning_effort"))
+        existing = [session for session in self.sessions.values() if session.key == key]
+        if len(existing) == 1:
+            # Canonicalize before cache lookup as well as strict prefix checking:
+            # equivalent retries reuse the reply instead of consuming a tool twice.
+            messages = reconcile_search_history(messages, existing[0].history)
         fingerprint = hashlib.sha256(
             compact([key, model, tools, effort, messages]).encode()
         ).hexdigest()
