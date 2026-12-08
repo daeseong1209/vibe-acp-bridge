@@ -32,7 +32,10 @@ def main():
     parser.add_argument("--upgrade-profile", action="store_true")
     parser.add_argument("--max-sessions", type=int, default=8)
     parser.add_argument(
-        "--idle-timeout", type=float, default=900, help="Completed-session idle timeout in seconds"
+        "--idle-timeout",
+        type=float,
+        default=86400,
+        help="Completed-session idle timeout in seconds (default: 86400, 24 hours)",
     )
     parser.add_argument(
         "--response-timeout",

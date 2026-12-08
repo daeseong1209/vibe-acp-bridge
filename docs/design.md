@@ -15,7 +15,7 @@ The fixed profile permits execution only through `bridge_*` MCP tools. Native fi
 
 ## Sessions and failures
 
-`prompt_cache_key` is used as an **exclusive conversation identifier**, not a shared cache grouping. The complete normalized history must extend the prior history. Tool-set, model, or reasoning changes require a new conversation. Eight sessions are retained by default; `--max-sessions` accepts 1–32. Completed sessions expire after 15 idle minutes by default (`--idle-timeout`), checked both on admission and by a 30-second background sweep. Busy requests and pending tools are not idle. Terminal conversation failures immediately close their runtime and release the slot; a competing busy request cannot close another request's session.
+`prompt_cache_key` is used as an **exclusive conversation identifier**, not a shared cache grouping. The complete normalized history must extend the prior history. Tool-set, model, or reasoning changes require a new conversation. Eight sessions are retained by default; `--max-sessions` accepts 1–32. Completed sessions expire after 24 idle hours by default (`--idle-timeout`, 86400 seconds), checked both on admission and by a 30-second background sweep. Busy requests and pending tools are not idle. Terminal conversation failures immediately close their runtime and release the slot; a competing busy request cannot close another request's session.
 
 The authenticated session list/close endpoints let an operator reclaim a stopped
 task without restarting all conversations. The list contains opaque runtime IDs,

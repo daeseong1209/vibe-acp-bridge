@@ -513,7 +513,7 @@ class Manager:
         origin: str,
         turn_timeout: float = 600,
         max_sessions: int = 8,
-        idle_timeout: float = 900,
+        idle_timeout: float = 86400,
         tool_timeout: float = 600,
     ):
         self.root, self.command, self.origin = root, command, origin
