@@ -117,6 +117,18 @@ instructions, changed answers, and pending-call changes still fail. Reconciliati
 uses separate positions in retained and incoming histories to support multiple
 completed search turns without accepting edits elsewhere.
 
+Consecutive hosted search cells are another wire boundary change: OpenCodex's
+Responses parser collects them into one assistant tool-call batch and places the
+rebuilt results after it. Before pairwise comparison, the bridge expands such a
+group back into separate call/result pairs. This is allowed only for empty-text
+assistant batches whose calls are all searches, whose adjacent results have
+matching IDs in order, and whose corresponding search pairs are already fully
+retained. Expansion cannot extend into a new or pending call, erase intervening
+host messages, or reorder ordinary tools. The existing exact query/result/alias
+checks then run on every pair. Any later mismatch discards the whole attempted
+reconciliation. A pinned fixture from OpenCodex's actual parser and Chat adapter
+tests this contract, in addition to the fake-ACP continuation/retry test.
+
 Mismatch diagnostics record query-equivalence flags, ID categories and adjacent
 message shapes/hashes, never queries, search results or instructions. The live
 search probe exercises the actual Codex/OpenCodex sidecar and another turn in the
@@ -125,6 +137,8 @@ Repeated `--extra-query` arguments exercise the search-budget branch;
 `--provider` selects a separately configured staging route without restarting
 the shared bridge. The probe counts actual hosted queries so an ignored batch
 request cannot be mistaken for coverage of that branch.
+`--sequential-searches` instead requires one observed hosted cell for each query
+to exercise grouping of separate searches.
 
 In the pinned runtime, `bridge_host_N` is the configuration/permission name;
 the program-callable route is `mcp_bridge.host_N`. The prompt uses that route

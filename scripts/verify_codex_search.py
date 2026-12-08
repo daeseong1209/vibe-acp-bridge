@@ -21,6 +21,7 @@ async def check(
     check_files: bool = False,
     provider: str = "vibe-acp",
     extra_queries: list[str] | None = None,
+    sequential_searches: bool = False,
 ) -> bool:
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="vibe-codex-search-") as directory:
@@ -100,6 +101,13 @@ async def check(
                 else "Make exactly one hosted web_search call with these exact queries in its "
                 "queries array: " + json.dumps(queries, ensure_ascii=False) + ". "
             )
+            if sequential_searches:
+                search_request = (
+                    "Make exactly " + str(len(queries)) + " separate hosted web_search calls, "
+                    "one query per call, in this order: "
+                    + json.dumps(queries, ensure_ascii=False)
+                    + ". Wait for each result before making the next call; do not combine queries. "
+                )
             prompts = [
                 search_request + "First briefly announce the search, "
                 "then use hosted web search and answer concisely with a source link. "
@@ -170,6 +178,7 @@ async def check(
                 )
                 and summaries[0]["searches"] > 0
                 and summaries[0]["search_queries"] >= len(queries)
+                and (not sequential_searches or summaries[0]["searches"] == len(queries))
                 and summaries[1]["searches"] == 0
                 and all(s["has_source_link"] for s in summaries[:2])
                 and (
@@ -206,6 +215,11 @@ async def check(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--sequential-searches",
+        action="store_true",
+        help="Run each supplied query as a separate call to test grouped hosted-cell replay",
+    )
+    parser.add_argument(
         "--model", required=True, choices=["deepseek-v4-1-flash-1017", "zai-glm-5-3"]
     )
     parser.add_argument("--query", default="Python official documentation")
@@ -229,7 +243,14 @@ def main():
     return (
         0
         if asyncio.run(
-            check(args.model, args.query, args.check_files, args.provider, args.extra_query)
+            check(
+                args.model,
+                args.query,
+                args.check_files,
+                args.provider,
+                args.extra_query,
+                args.sequential_searches,
+            )
         )
         else 1
     )

@@ -1,0 +1,59 @@
+[
+  {
+    "role": "user",
+    "content": "Find fixture sources."
+  },
+  {
+    "role": "assistant",
+    "tool_calls": [
+      {
+        "id": "ws_11111111111111111111111111111111",
+        "type": "function",
+        "function": {
+          "name": "web_search",
+          "arguments": "{\"query\":\"fixture 1\"}"
+        }
+      },
+      {
+        "id": "ws_22222222222222222222222222222222",
+        "type": "function",
+        "function": {
+          "name": "web_search",
+          "arguments": "{\"query\":\"fixture 2\"}"
+        }
+      },
+      {
+        "id": "ws_33333333333333333333333333333333",
+        "type": "function",
+        "function": {
+          "name": "web_search",
+          "arguments": "{\"query\":\"fixture 3\"}"
+        }
+      }
+    ],
+    "content": ""
+  },
+  {
+    "role": "tool",
+    "tool_call_id": "ws_11111111111111111111111111111111",
+    "content": "Earlier web search for: \"fixture 1\".\nThe result text of this search is not available in the replayed conversation history."
+  },
+  {
+    "role": "tool",
+    "tool_call_id": "ws_22222222222222222222222222222222",
+    "content": "Earlier web search for: \"fixture 2\".\nThe result text of this search is not available in the replayed conversation history."
+  },
+  {
+    "role": "tool",
+    "tool_call_id": "ws_33333333333333333333333333333333",
+    "content": "Earlier web search for: \"fixture 3\".\nThe result text of this search is not available in the replayed conversation history."
+  },
+  {
+    "role": "assistant",
+    "content": "The fixture answer."
+  },
+  {
+    "role": "user",
+    "content": "Continue."
+  }
+]

@@ -69,6 +69,47 @@ def missing_search_result(queries: list[str]) -> str:
     )
 
 
+def split_completed_search_batch(
+    messages: list[dict], index: int, history: list[dict], old_index: int
+) -> list[dict] | None:
+    """Undo OpenCodex's grouping of consecutive completed hosted search cells.
+
+    The group must fit entirely inside this runtime's retained search/result
+    pairs. Do not split new calls or a pending call, cross arbitrary messages,
+    or move host tool results. The main reconciliation still validates every
+    query, result body and alias, and discards all changes on any mismatch.
+    """
+    message = messages[index]
+    calls = message.get("tool_calls", [])
+    if message["role"] != "assistant" or message["content"] or len(calls) < 2:
+        return None
+    if index + len(calls) >= len(messages) or old_index + 2 * len(calls) > len(history):
+        return None
+    expanded = []
+    for offset, call in enumerate(calls):
+        if retained_search_nudge(history, old_index):
+            old_index += 1
+        if old_index + 1 >= len(history):
+            return None
+        old_message, old_result = history[old_index : old_index + 2]
+        old_calls = old_message.get("tool_calls", [])
+        result = messages[index + offset + 1]
+        if (
+            search_queries(call) is None
+            or old_message["role"] != "assistant"
+            or len(old_calls) != 1
+            or search_queries(old_calls[0]) is None
+            or old_result["role"] != "tool"
+            or old_result.get("tool_call_id") != old_calls[0]["id"]
+            or result["role"] != "tool"
+            or result.get("tool_call_id") != call["id"]
+        ):
+            return None
+        expanded.extend(({**message, "tool_calls": [call]}, result))
+        old_index += 2
+    return expanded
+
+
 def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[dict]:
     """Return a canonical copy only if the entire overlapping prefix is equivalent.
 
@@ -82,9 +123,13 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
     OpenCodex's exact forced-answer nudge can also disappear on the next turn.
     Restore it only after its completed search pair, and still match the following
     assistant message. Other instructions may not be omitted or changed.
+    Consecutive completed hosted cells can arrive grouped into one assistant
+    message and adjacent results. Split that known group before comparing pairs;
+    this never makes multiple new or pending host calls acceptable.
     Short prefixes are useful only for exact cached retries. The caller must still
     enforce the full prefix and pending-call checks on any cache miss.
     """
+    original = messages
     aligned = []
     consumed_aliases: set[str] = set()
     old_index = index = 0
@@ -102,6 +147,12 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
             old_index += 1
             continue
         old_calls, new_calls = expected.get("tool_calls", []), received.get("tool_calls", [])
+        if len(new_calls) > 1:
+            expanded = split_completed_search_batch(messages, index, history, old_index)
+            if expanded is None:
+                return original
+            messages = messages[:index] + expanded + messages[index + len(new_calls) + 1 :]
+            continue
         if (
             expected["role"] != "assistant"
             or received["role"] != "assistant"
@@ -109,11 +160,11 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
             or len(new_calls) != 1
             or received["content"] not in ("", expected["content"])
         ):
-            return messages
+            return original
         old_call, new_call = old_calls[0], new_calls[0]
         queries = search_queries(old_call)
         if queries is None or search_queries(new_call) != queries:
-            return messages
+            return original
         if old_call["id"] != new_call["id"]:
             alias = new_call["id"]
             if (
@@ -123,7 +174,7 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
                 or index + 1 >= len(messages)
                 or old_index + 1 >= len(history)
             ):
-                return messages
+                return original
             old_result, new_result = history[old_index + 1], messages[index + 1]
             if (
                 old_result["role"] != "tool"
@@ -143,7 +194,7 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
                     for item in messages[index + 2 :]
                 )
             ):
-                return messages
+                return original
             consumed_aliases.add(alias)
             aligned.extend((expected, old_result))
             old_index += 2

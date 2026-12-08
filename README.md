@@ -70,6 +70,21 @@ reading a random Markdown fixture: GLM 5.3 in 175.3 seconds, DeepSeek in
 check used the reported Japanese manga topic. These are bounded checks of this
 failure path, not a long-duration reliability guarantee.
 
+Another follow-up report exposed grouping of **separate** searches: OpenCodex
+replays consecutive hosted search cells as one assistant message with several
+calls, followed by their results. The bridge now splits that representation
+only when the entire group matches completed search pairs retained by the same
+live runtime. Query order, results and unique IDs are still checked; pending
+searches, mixed ordinary tools, missing results and altered messages are rejected.
+The regression suite now has 85 Python tests, including a wire fixture generated
+by OpenCodex 2.100.14 itself and a three-search HTTP continuation/retry test.
+Isolated actual-Codex probes on 2026-12-08 completed three separate searches,
+a follow-up without another search, and a random Markdown file read with no
+reported errors: GLM 5.3 in 74.5 seconds and DeepSeek in 47.1 seconds.
+The reported natural-language comic lookup and collection-source follow-up also
+completed on GLM in 101.7 seconds; the first turn made two search calls and the
+follow-up made another, without a history mismatch.
+
 Use repeated `--extra-query` arguments to cover batched searches, and `--provider`
 to target an independently configured staging bridge:
 
@@ -80,6 +95,10 @@ uv run python scripts/verify_codex_search.py --provider vibe-stage --model zai-g
   --extra-query 'Python json official documentation' \
   --extra-query 'Python asyncio official documentation' --check-files
 ```
+
+Add `--sequential-searches` to send the queries as separate calls. The check
+requires the observed search-call count to match, so a model combining queries
+cannot accidentally pass as coverage of grouped hosted-cell replay.
 
 **Restarting the bridge ends idle conversations as well as active ones.** An idle
 session is waiting for the user's next message, not safe to discard. After a

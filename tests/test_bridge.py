@@ -15,7 +15,7 @@ from vibe_acp_bridge.runtime import (
     initialize_state,
     validate_state,
 )
-from vibe_acp_bridge.search_history import SEARCH_ANSWER_NUDGE
+from vibe_acp_bridge.search_history import SEARCH_ANSWER_NUDGE, missing_search_result
 from vibe_acp_bridge.server import create_app
 from vibe_acp_bridge.session import Manager
 
@@ -352,6 +352,55 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_search_budget_nudge_preserves_developer_role(self):
         await self.replay_search_cell(nudge_role="developer")
+
+    async def test_grouped_completed_searches_continue_without_rerunning_calls(self):
+        body = self.body("SEARCH_TOOL_ROUNDTRIP MULTI_TOOLS")
+        body["tools"] = [
+            {
+                "type": "function",
+                "function": {"name": "web_search", "parameters": {"type": "object"}},
+            }
+        ]
+        calls, results = [], []
+        for index in range(3):
+            response = await self.post(body)
+            self.assertEqual(response.status, 200)
+            message = (await response.json())["choices"][0]["message"]
+            call = json.loads(json.dumps(message["tool_calls"][0]))
+            result = {"role": "tool", "tool_call_id": call["id"], "content": f"RESULT_{index}"}
+            body["messages"].extend([message, result])
+            alias = "ws_" + str(index + 1) * 32
+            call["id"] = alias
+            calls.append(call)
+            results.append(
+                {
+                    **result,
+                    "tool_call_id": alias,
+                    "content": missing_search_result(["fixture lookup"]),
+                }
+            )
+        body["messages"].append({"role": "system", "content": SEARCH_ANSWER_NUDGE})
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        answer = (await response.json())["choices"][0]["message"]
+        session = next(iter(self.manager.sessions.values()))
+        retained = json.loads(json.dumps(session.history))
+        body["messages"] = [
+            body["messages"][0],
+            {"role": "assistant", "content": "", "tool_calls": calls},
+            *results,
+            answer,
+            {"role": "user", "content": "Continue."},
+        ]
+        response = await self.post(body)
+        self.assertEqual(response.status, 200)
+        reply = await response.json()
+        self.assertEqual(session.history[: len(retained)], retained)
+        self.assertEqual(session.sequence, 3)
+        retry = await self.post(body)
+        self.assertEqual(retry.status, 200)
+        self.assertEqual((await retry.json())["id"], reply["id"])
+        self.assertEqual(session.sequence, 3)
 
     async def test_search_reconciliation_rejects_changed_content_query_and_pending_id(self):
         for change in ("text", "query", "extra_argument", "name", "pending_id", "user"):
