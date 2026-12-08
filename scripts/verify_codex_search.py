@@ -15,7 +15,13 @@ import time
 from pathlib import Path
 
 
-async def check(model: str, query: str, check_files: bool = False) -> bool:
+async def check(
+    model: str,
+    query: str,
+    check_files: bool = False,
+    provider: str = "vibe-acp",
+    extra_queries: list[str] | None = None,
+) -> bool:
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="vibe-codex-search-") as directory:
         nonce = "SEARCH_THEN_READ_" + secrets.token_hex(12)
@@ -72,7 +78,7 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
                 2,
                 "thread/start",
                 {
-                    "model": "vibe-acp/" + model,
+                    "model": provider + "/" + model,
                     "cwd": directory,
                     "approvalPolicy": "never",
                     "sandbox": "read-only",
@@ -87,8 +93,15 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
             )
             thread_id = result["thread"]["id"]
             summaries = []
+            queries = [query, *(extra_queries or [])]
+            search_request = (
+                "Search the web once for: " + query + ". "
+                if len(queries) == 1
+                else "Make exactly one hosted web_search call with these exact queries in its "
+                "queries array: " + json.dumps(queries, ensure_ascii=False) + ". "
+            )
             prompts = [
-                "Search the web once for: " + query + ". First briefly announce the search, "
+                search_request + "First briefly announce the search, "
                 "then use hosted web search and answer concisely with a source link. "
                 "Do not use local tools or agents. Stop if any tool fails; do not retry.",
                 "Using only the search result already obtained, give a one-sentence summary "
@@ -108,6 +121,7 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
                     identifier,
                 )
                 searches = 0
+                search_queries = 0
                 commands = 0
                 answer = ""
                 errors = []
@@ -123,6 +137,7 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
                             item = params.get("item", {})
                             if item.get("type") == "webSearch":
                                 searches += 1
+                                search_queries += len(item.get("action", {}).get("queries") or [1])
                             if item.get("type") == "agentMessage":
                                 answer += item.get("text", "")
                             if item.get("type") == "commandExecution" and item.get("exitCode") == 0:
@@ -135,6 +150,7 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
                                 "turn": index + 1,
                                 "status": turn.get("status"),
                                 "searches": searches,
+                                "search_queries": search_queries,
                                 "has_answer": bool(answer.strip()),
                                 "has_source_link": "https://" in answer or "http://" in answer,
                                 "host_commands": commands,
@@ -153,6 +169,7 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
                     for s in summaries
                 )
                 and summaries[0]["searches"] > 0
+                and summaries[0]["search_queries"] >= len(queries)
                 and summaries[1]["searches"] == 0
                 and all(s["has_source_link"] for s in summaries[:2])
                 and (
@@ -168,6 +185,7 @@ async def check(model: str, query: str, check_files: bool = False) -> bool:
                 json.dumps(
                     {
                         "model": model,
+                        "provider": provider,
                         "passed": passed,
                         "elapsed_seconds": round(time.monotonic() - started, 1),
                     }
@@ -192,12 +210,29 @@ def main():
     )
     parser.add_argument("--query", default="Python official documentation")
     parser.add_argument(
+        "--extra-query",
+        action="append",
+        default=[],
+        help="Add an exact query to the same search call; repeat to test the sidecar search limit",
+    )
+    parser.add_argument(
+        "--provider",
+        default="vibe-acp",
+        help="OpenCodex provider name, including a separately configured staging provider",
+    )
+    parser.add_argument(
         "--check-files",
         action="store_true",
         help="Also read a temporary Markdown fixture in a third turn",
     )
     args = parser.parse_args()
-    return 0 if asyncio.run(check(args.model, args.query, args.check_files)) else 1
+    return (
+        0
+        if asyncio.run(
+            check(args.model, args.query, args.check_files, args.provider, args.extra_query)
+        )
+        else 1
+    )
 
 
 if __name__ == "__main__":

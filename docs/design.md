@@ -105,10 +105,26 @@ messages still fail. Canonicalization precedes retry-cache lookup so equivalent
 retries do not consume a tool result twice. A cache miss still requires the full
 retained prefix and the existing pending-result validation.
 
+When OpenCodex 2.100.14 exhausts its per-turn search budget, it appends a fixed
+forced-answer developer instruction to the model iteration. That instruction
+is not a client-visible conversation item, so the next Codex turn omits it.
+The bridge restores only the exact known instruction it already retained,
+immediately after a completed search pair and before a matching assistant
+answer or call. Its original system/developer role is preserved. This does not
+send the instruction or search again to Vibe; it reconstructs the already
+consumed prefix so only genuinely new messages are delivered. Arbitrary missing
+instructions, changed answers, and pending-call changes still fail. Reconciliation
+uses separate positions in retained and incoming histories to support multiple
+completed search turns without accepting edits elsewhere.
+
 Mismatch diagnostics record query-equivalence flags, ID categories and adjacent
 message shapes/hashes, never queries, search results or instructions. The live
 search probe exercises the actual Codex/OpenCodex sidecar and another turn in the
 same ephemeral task; optional Markdown reading checks a host tool after search.
+Repeated `--extra-query` arguments exercise the search-budget branch;
+`--provider` selects a separately configured staging route without restarting
+the shared bridge. The probe counts actual hosted queries so an ignored batch
+request cannot be mistaken for coverage of that branch.
 
 In the pinned runtime, `bridge_host_N` is the configuration/permission name;
 the program-callable route is `mcp_bridge.host_N`. The prompt uses that route

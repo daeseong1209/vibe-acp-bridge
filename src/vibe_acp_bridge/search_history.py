@@ -2,10 +2,40 @@
 
 Only reconcile against this live session's own retained prefix. User messages,
 ordinary host calls, query values and result bodies must still match exactly.
+The known request-local search-budget nudge may be restored from retained history.
 """
 
 import json
 import re
+
+# OpenCodex 2.100.14, web-search/loop.ts: forcedAnswerNudge(). This
+# request-local instruction disappears from the client's next turn. Restore
+# only a copy this runtime already received, never inject it into a new turn.
+SEARCH_ANSWER_NUDGE = (
+    "Answer the user's question now using the web search results already gathered above. "
+    "Ground your answer in what those results actually say, and reference the relevant sources "
+    "when they are available. Do not claim you lack information that the results contain, and do "
+    "not invent sources that were not returned."
+)
+
+
+def retained_search_nudge(history: list[dict], index: int) -> bool:
+    """Recognize an already consumed nudge between a search result and its answer."""
+    if index < 2 or index + 1 >= len(history):
+        return False
+    nudge = history[index]
+    call_message, result = history[index - 2 : index]
+    calls = call_message.get("tool_calls", [])
+    return (
+        nudge
+        in ({"role": role, "content": SEARCH_ANSWER_NUDGE} for role in ("system", "developer"))
+        and call_message["role"] == "assistant"
+        and len(calls) == 1
+        and search_queries(calls[0]) is not None
+        and result["role"] == "tool"
+        and result.get("tool_call_id") == calls[0]["id"]
+        and history[index + 1]["role"] == "assistant"
+    )
 
 
 def search_queries(call: dict) -> list[str] | None:
@@ -49,17 +79,27 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
     placeholder. In the latter case retain our own already-observed result,
     never invent a result or dispatch another search. This cannot settle a
     pending host call.
+    OpenCodex's exact forced-answer nudge can also disappear on the next turn.
+    Restore it only after its completed search pair, and still match the following
+    assistant message. Other instructions may not be omitted or changed.
     Short prefixes are useful only for exact cached retries. The caller must still
     enforce the full prefix and pending-call checks on any cache miss.
     """
-    aligned = list(messages)
-    overlap = min(len(messages), len(history))
+    aligned = []
     consumed_aliases: set[str] = set()
-    index = 0
-    while index < overlap:
-        expected, received = history[index], aligned[index]
+    old_index = index = 0
+    while index < len(messages) and old_index < len(history):
+        expected, received = history[old_index], messages[index]
         if expected == received:
+            aligned.append(expected)
+            old_index += 1
             index += 1
+            continue
+        if received["role"] == "assistant" and retained_search_nudge(history, old_index):
+            # The following answer/call still has to match. If it does not, the
+            # entire reconciliation is discarded, including earlier aliases.
+            aligned.append(expected)
+            old_index += 1
             continue
         old_calls, new_calls = expected.get("tool_calls", []), received.get("tool_calls", [])
         if (
@@ -80,10 +120,11 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
                 not isinstance(alias, str)
                 or not re.fullmatch(r"ws_[a-f0-9]{32}", alias)
                 or alias in consumed_aliases
-                or index + 1 >= overlap
+                or index + 1 >= len(messages)
+                or old_index + 1 >= len(history)
             ):
                 return messages
-            old_result, new_result = history[index + 1], messages[index + 1]
+            old_result, new_result = history[old_index + 1], messages[index + 1]
             if (
                 old_result["role"] != "tool"
                 or old_result.get("tool_call_id") != old_call["id"]
@@ -104,7 +145,11 @@ def reconcile_search_history(messages: list[dict], history: list[dict]) -> list[
             ):
                 return messages
             consumed_aliases.add(alias)
-            aligned[index + 1] = old_result
-        aligned[index] = expected
+            aligned.extend((expected, old_result))
+            old_index += 2
+            index += 2
+            continue
+        aligned.append(expected)
+        old_index += 1
         index += 1
-    return aligned
+    return aligned + messages[index:]

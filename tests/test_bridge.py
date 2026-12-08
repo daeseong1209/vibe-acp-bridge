@@ -15,6 +15,7 @@ from vibe_acp_bridge.runtime import (
     initialize_state,
     validate_state,
 )
+from vibe_acp_bridge.search_history import SEARCH_ANSWER_NUDGE
 from vibe_acp_bridge.server import create_app
 from vibe_acp_bridge.session import Manager
 
@@ -299,10 +300,15 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await repeated.json())["id"], reply["id"])
         self.assertEqual(session.sequence, 1)
 
-    async def replay_search_cell(self, missing=False):
+    async def replay_search_cell(self, missing=False, nudge_role=None):
         body = await self.start_search_tool()
+        if nudge_role:
+            body["messages"].append({"role": nudge_role, "content": SEARCH_ANSWER_NUDGE})
         response = await self.post(body)
+        self.assertEqual(response.status, 200)
         reply = await response.json()
+        if nudge_role:
+            body["messages"].pop()
         original_call = body["messages"][1]["tool_calls"][0]["id"]
         alias = "ws_" + "a" * 32
         body["messages"][1]["content"] = ""
@@ -320,18 +326,32 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         ]
         response = await self.post(body)
         self.assertEqual(response.status, 200)
+        continued = await response.json()
         session = next(iter(self.manager.sessions.values()))
         self.assertEqual(session.sequence, 1)
         self.assertEqual(session.history[1]["tool_calls"][0]["id"], original_call)
         self.assertEqual(session.history[2]["tool_call_id"], original_call)
         self.assertEqual(session.history[2]["content"], "SEARCH_RESULT")
         self.assertEqual(body["messages"][2]["tool_call_id"], alias)
+        if nudge_role:
+            self.assertEqual(
+                session.history[3], {"role": nudge_role, "content": SEARCH_ANSWER_NUDGE}
+            )
+        repeated = await self.post(body)
+        self.assertEqual(repeated.status, 200)
+        self.assertEqual((await repeated.json())["id"], continued["id"])
 
     async def test_completed_search_cell_replay_preserves_runtime_and_result(self):
         await self.replay_search_cell()
 
     async def test_search_cell_placeholder_uses_only_our_already_observed_result(self):
         await self.replay_search_cell(missing=True)
+
+    async def test_search_budget_nudge_can_disappear_on_client_followup(self):
+        await self.replay_search_cell(missing=True, nudge_role="system")
+
+    async def test_search_budget_nudge_preserves_developer_role(self):
+        await self.replay_search_cell(nudge_role="developer")
 
     async def test_search_reconciliation_rejects_changed_content_query_and_pending_id(self):
         for change in ("text", "query", "extra_argument", "name", "pending_id", "user"):

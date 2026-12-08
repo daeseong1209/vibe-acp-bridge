@@ -43,9 +43,9 @@ reconciles these representations against the same live session's retained
 history. An exact OpenCodex missing-result placeholder may reuse the result
 already observed in that session. Changed queries, arbitrary result text,
 pending-call ID changes and ordinary host-tool changes still fail closed.
-This is not restoration after a bridge restart or context compaction. The local
-suite has 66 tests. Fresh GLM and DeepSeek checks both completed a hosted search
-and a follow-up answer without a second search; GLM also passed the reported
+This is not restoration after a bridge restart or context compaction. The
+initial search-fix suite had 66 tests. Fresh GLM and DeepSeek checks both completed
+a hosted search and a follow-up answer without a second search; GLM also passed the reported
 Japanese manga query. To repeat the opt-in paid check:
 
 ```sh
@@ -55,6 +55,31 @@ uv run python scripts/verify_codex_search.py --model zai-glm-5-3 --check-files
 `--check-files` adds a third turn that reads a disposable Markdown fixture through
 Codex. The probe uses a fresh ephemeral app server; it does not restart the shared
 bridge or replay another task.
+
+A subsequent four-query report exposed a separate failure: after reaching its
+search limit, OpenCodex adds a temporary forced-answer instruction that disappears
+from the next client turn. The bridge now restores that exact already-consumed
+instruction at its original search/result boundary; it still rejects changed
+answers, user messages, arbitrary instructions and pending tool IDs. This fix
+has 76 Python regression tests, including repeated search turns and equivalent
+retries. The earlier single-query smoke tests did not cover this limit branch.
+In an isolated bridge on 2026-12-08, actual Codex/OpenCodex checks passed a
+four-query search, a follow-up without searching again, and a host command
+reading a random Markdown fixture: GLM 5.3 in 175.3 seconds, DeepSeek in
+105.1 seconds, with no reported errors or denied native permissions. The GLM
+check used the reported Japanese manga topic. These are bounded checks of this
+failure path, not a long-duration reliability guarantee.
+
+Use repeated `--extra-query` arguments to cover batched searches, and `--provider`
+to target an independently configured staging bridge:
+
+```sh
+uv run python scripts/verify_codex_search.py --provider vibe-stage --model zai-glm-5-3 \
+  --query 'Python official documentation' \
+  --extra-query 'Python pathlib official documentation' \
+  --extra-query 'Python json official documentation' \
+  --extra-query 'Python asyncio official documentation' --check-files
+```
 
 **Restarting the bridge ends idle conversations as well as active ones.** An idle
 session is waiting for the user's next message, not safe to discard. After a
